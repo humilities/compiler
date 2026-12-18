@@ -1,0 +1,9 @@
+[package]
+name = "kite"
+version = "0.1.0"
+edition = "2021"
+description = "A small language compiled to stack bytecode and run on a stack virtual machine"
+
+[[bin]]
+name = "kite"
+path = "src/main.rs"

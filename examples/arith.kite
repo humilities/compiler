@@ -1,0 +1,4 @@
+// Arithmetic and a comparison. Multiplication happens before addition.
+let x = 2 + 3 * 4;
+print(x);
+print(x > 10);

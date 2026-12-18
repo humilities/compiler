@@ -1,0 +1,356 @@
+//! Compile a type-checked program to stack bytecode.
+//!
+//! Locals live in numbered slots in the call frame. Block scope is tracked
+//! here only so a name can be reused after its block ends; the virtual machine
+//! keeps one slot array sized to the high-water mark.
+
+use std::collections::HashMap;
+
+use crate::ast::{BinaryOp, Expr, ExprKind, Function, Program, Stmt, StmtKind, UnaryOp};
+use crate::bytecode::{CompiledFn, CompiledProgram, Instr, Op};
+use crate::error::Error;
+
+pub(crate) fn compile(program: &Program) -> Result<CompiledProgram, Error> {
+    if program.functions.len() >= u16::MAX as usize {
+        return Err(Error::plain("too many functions to compile"));
+    }
+    let mut functions = HashMap::new();
+    for (index, function) in program.functions.iter().enumerate() {
+        functions.insert(function.name.clone(), (index + 1) as u16);
+    }
+    let mut compiler = Compiler {
+        functions,
+        code: Vec::new(),
+        locals: Vec::new(),
+        scope_depth: 0,
+        max_slots: 0,
+    };
+    let main = compiler.compile_main(&program.statements)?;
+    let mut compiled = vec![main];
+    for function in &program.functions {
+        compiled.push(compiler.compile_function(function)?);
+    }
+    Ok(CompiledProgram {
+        functions: compiled,
+    })
+}
+
+struct Local {
+    name: String,
+    depth: i32,
+    slot: u16,
+}
+
+struct Compiler {
+    functions: HashMap<String, u16>,
+    code: Vec<Instr>,
+    locals: Vec<Local>,
+    scope_depth: i32,
+    max_slots: usize,
+}
+
+impl Compiler {
+    fn compile_main(&mut self, statements: &[Stmt]) -> Result<CompiledFn, Error> {
+        self.reset();
+        for statement in statements {
+            self.compile_stmt(statement)?;
+        }
+        let line = statements
+            .last()
+            .map(|statement| statement.line)
+            .unwrap_or(1);
+        self.emit(Op::Halt, line);
+        Ok(self.take_function("<main>", 0))
+    }
+
+    fn compile_function(&mut self, function: &Function) -> Result<CompiledFn, Error> {
+        self.reset();
+        for param in &function.params {
+            self.add_local(&param.name, param.line)?;
+        }
+        for statement in &function.body {
+            self.compile_stmt(statement)?;
+        }
+        self.emit(Op::MissingReturn, function.line);
+        Ok(self.take_function(&function.name, function.params.len()))
+    }
+
+    fn reset(&mut self) {
+        self.code.clear();
+        self.locals.clear();
+        self.scope_depth = 0;
+        self.max_slots = 0;
+    }
+
+    fn take_function(&mut self, name: &str, arity: usize) -> CompiledFn {
+        CompiledFn {
+            name: name.to_string(),
+            arity,
+            nslots: self.max_slots,
+            code: std::mem::take(&mut self.code),
+        }
+    }
+
+    fn compile_stmt(&mut self, statement: &Stmt) -> Result<(), Error> {
+        match &statement.kind {
+            StmtKind::Let { name, value } => {
+                self.compile_expr(value)?;
+                let slot = self.add_local(name, statement.line)?;
+                self.emit(Op::SetLocal(slot), statement.line);
+            }
+            StmtKind::Assign { name, value } => {
+                self.compile_expr(value)?;
+                let slot = self.resolve(name, statement.line)?;
+                self.emit(Op::SetLocal(slot), statement.line);
+            }
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => self.compile_if(cond, then_body, else_body.as_deref())?,
+            StmtKind::While { cond, body } => self.compile_while(cond, body)?,
+            StmtKind::Return { value } => {
+                self.compile_expr(value)?;
+                self.emit(Op::Return, statement.line);
+            }
+            StmtKind::Print { value } => {
+                self.compile_expr(value)?;
+                self.emit(Op::Print, statement.line);
+            }
+            StmtKind::Expr(expr) => {
+                self.compile_expr(expr)?;
+                self.emit(Op::Pop, expr.line);
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_if(
+        &mut self,
+        cond: &Expr,
+        then_body: &[Stmt],
+        else_body: Option<&[Stmt]>,
+    ) -> Result<(), Error> {
+        self.compile_expr(cond)?;
+        let else_jump = self.emit_jump(true, cond.line);
+        self.compile_block(then_body)?;
+        if let Some(else_body) = else_body {
+            let end_jump = self.emit_jump(false, cond.line);
+            self.patch_jump(else_jump)?;
+            self.compile_block(else_body)?;
+            self.patch_jump(end_jump)?;
+        } else {
+            self.patch_jump(else_jump)?;
+        }
+        Ok(())
+    }
+
+    fn compile_while(&mut self, cond: &Expr, body: &[Stmt]) -> Result<(), Error> {
+        let start = self.code.len();
+        self.compile_expr(cond)?;
+        let exit_jump = self.emit_jump(true, cond.line);
+        self.compile_block(body)?;
+        self.emit_loop(start, cond.line)?;
+        self.patch_jump(exit_jump)?;
+        Ok(())
+    }
+
+    fn compile_block(&mut self, statements: &[Stmt]) -> Result<(), Error> {
+        self.begin_scope();
+        for statement in statements {
+            self.compile_stmt(statement)?;
+        }
+        self.end_scope();
+        Ok(())
+    }
+
+    fn compile_expr(&mut self, expr: &Expr) -> Result<(), Error> {
+        match &expr.kind {
+            ExprKind::Int(value) => self.emit(Op::PushInt(*value), expr.line),
+            ExprKind::Bool(value) => self.emit(Op::PushBool(*value), expr.line),
+            ExprKind::Ident(name) => {
+                let slot = self.resolve(name, expr.line)?;
+                self.emit(Op::GetLocal(slot), expr.line);
+            }
+            ExprKind::Unary { op, expr: inner } => {
+                self.compile_expr(inner)?;
+                let opcode = match op {
+                    UnaryOp::Neg => Op::Neg,
+                    UnaryOp::Not => Op::Not,
+                };
+                self.emit(opcode, expr.line);
+            }
+            ExprKind::Binary { op, left, right } => {
+                self.compile_expr(left)?;
+                self.compile_expr(right)?;
+                self.emit(binary_op(*op), expr.line);
+            }
+            ExprKind::Call { name, args } => {
+                for arg in args {
+                    self.compile_expr(arg)?;
+                }
+                let Some(index) = self.functions.get(name).copied() else {
+                    return Err(Error::at(
+                        expr.line,
+                        format!("internal error: unknown function '{name}' during compilation"),
+                    ));
+                };
+                self.emit(Op::Call(index), expr.line);
+            }
+        }
+        Ok(())
+    }
+
+    fn add_local(&mut self, name: &str, line: usize) -> Result<u16, Error> {
+        if self.locals.len() > u16::MAX as usize {
+            return Err(Error::at(
+                line,
+                "this function has too many local variables",
+            ));
+        }
+        let slot = self.locals.len() as u16;
+        self.locals.push(Local {
+            name: name.to_string(),
+            depth: self.scope_depth,
+            slot,
+        });
+        self.max_slots = self.max_slots.max(self.locals.len());
+        Ok(slot)
+    }
+
+    fn resolve(&self, name: &str, line: usize) -> Result<u16, Error> {
+        for local in self.locals.iter().rev() {
+            if local.name == name {
+                return Ok(local.slot);
+            }
+        }
+        Err(Error::at(
+            line,
+            format!("internal error: unknown variable '{name}' during compilation"),
+        ))
+    }
+
+    fn begin_scope(&mut self) {
+        self.scope_depth += 1;
+    }
+
+    fn end_scope(&mut self) {
+        self.scope_depth -= 1;
+        while self
+            .locals
+            .last()
+            .is_some_and(|local| local.depth > self.scope_depth)
+        {
+            self.locals.pop();
+        }
+    }
+
+    fn emit(&mut self, op: Op, line: usize) {
+        self.code.push(Instr { op, line });
+    }
+
+    fn emit_jump(&mut self, if_false: bool, line: usize) -> usize {
+        let index = self.code.len();
+        let op = if if_false {
+            Op::JumpIfFalse(0)
+        } else {
+            Op::Jump(0)
+        };
+        self.emit(op, line);
+        index
+    }
+
+    fn patch_jump(&mut self, index: usize) -> Result<(), Error> {
+        let offset = self.code.len() as i64 - (index as i64 + 1);
+        let offset = i32::try_from(offset)
+            .map_err(|_| Error::plain("internal error: jump offset does not fit in 32 bits"))?;
+        match &mut self.code[index].op {
+            Op::Jump(slot) | Op::JumpIfFalse(slot) => *slot = offset,
+            _ => {
+                return Err(Error::plain(
+                    "internal error: tried to patch a jump that is not a jump",
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_loop(&mut self, loop_start: usize, line: usize) -> Result<(), Error> {
+        let offset = loop_start as i64 - (self.code.len() as i64 + 1);
+        let offset = i32::try_from(offset)
+            .map_err(|_| Error::plain("internal error: jump offset does not fit in 32 bits"))?;
+        self.emit(Op::Jump(offset), line);
+        Ok(())
+    }
+}
+
+fn binary_op(op: BinaryOp) -> Op {
+    match op {
+        BinaryOp::Add => Op::Add,
+        BinaryOp::Sub => Op::Sub,
+        BinaryOp::Mul => Op::Mul,
+        BinaryOp::Div => Op::Div,
+        BinaryOp::Eq => Op::Eq,
+        BinaryOp::Ne => Op::Ne,
+        BinaryOp::Lt => Op::Lt,
+        BinaryOp::Le => Op::Le,
+        BinaryOp::Gt => Op::Gt,
+        BinaryOp::Ge => Op::Ge,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emits_stack_bytecode_for_arithmetic_and_discarded_calls() {
+        let program = crate::compile_source("print(1 + 2);\n").unwrap();
+        let ops: Vec<Op> = program.functions[0]
+            .code
+            .iter()
+            .map(|instr| instr.op)
+            .collect();
+        assert_eq!(
+            ops,
+            vec![Op::PushInt(1), Op::PushInt(2), Op::Add, Op::Print, Op::Halt]
+        );
+
+        let program = crate::compile_source("fn f() {\n  return 1;\n}\nf();\n").unwrap();
+        assert!(program.functions[0]
+            .code
+            .iter()
+            .any(|instr| instr.op == Op::Pop));
+        assert!(program.functions[0]
+            .code
+            .iter()
+            .any(|instr| instr.op == Op::Call(1)));
+    }
+
+    #[test]
+    fn recursive_function_calls_itself() {
+        let source = "\
+fn fib(n) {
+  if n < 2 {
+    return n;
+  }
+  return fib(n - 1) + fib(n - 2);
+}
+";
+        let program = crate::compile_source(source).unwrap();
+        let fib = &program.functions[1];
+        assert_eq!(fib.name, "fib");
+        assert_eq!(fib.arity, 1);
+        assert!(fib.code.iter().any(|instr| instr.op == Op::Call(1)));
+        assert!(fib.code.iter().any(|instr| instr.op == Op::Return));
+    }
+
+    #[test]
+    fn type_errors_are_reported_before_code_generation() {
+        let err = crate::compile_source("print(1 + true);\n").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "line 1: the right side of '+' must be an int, found a bool"
+        );
+    }
+}

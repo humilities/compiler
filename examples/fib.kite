@@ -1,0 +1,10 @@
+// The tenth Fibonacci number, counted as fib(0) = 0 and fib(1) = 1.
+fn fib(n) {
+  if n < 2 {
+    return n;
+  } else {
+    return fib(n - 1) + fib(n - 2);
+  }
+}
+
+print(fib(10));
