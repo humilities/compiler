@@ -47,6 +47,8 @@ impl<'a> Lexer<'a> {
                 '!' => self.choice('=', TokenKind::BangEq, TokenKind::Bang),
                 '<' => self.choice('=', TokenKind::LtEq, TokenKind::Lt),
                 '>' => self.choice('=', TokenKind::GtEq, TokenKind::Gt),
+                '&' => self.both('&', TokenKind::And)?,
+                '|' => self.both('|', TokenKind::Or)?,
                 c if c.is_ascii_digit() => self.number()?,
                 c if is_ident_start(c) => self.identifier(),
                 c => {
@@ -74,6 +76,20 @@ impl<'a> Lexer<'a> {
             yes
         } else {
             no
+        }
+    }
+
+    /// `&&` and `||` only. A single `&` or `|` is still an unexpected character.
+    fn both(&mut self, second: char, kind: TokenKind) -> Result<TokenKind, Error> {
+        let line = self.line;
+        let Some(first) = self.advance() else {
+            return Err(Error::at(line, "unexpected character".to_string()));
+        };
+        if self.peek() == Some(second) {
+            self.advance();
+            Ok(kind)
+        } else {
+            Err(Error::at(line, format!("unexpected character '{first}'")))
         }
     }
 
@@ -240,6 +256,41 @@ mod tests {
                 TokenKind::Eq,
                 TokenKind::Eof,
             ]
+        );
+    }
+
+    #[test]
+    fn logical_and_and_or() {
+        assert_eq!(
+            kinds("a && b || c"),
+            vec![
+                TokenKind::Ident("a".to_string()),
+                TokenKind::And,
+                TokenKind::Ident("b".to_string()),
+                TokenKind::Or,
+                TokenKind::Ident("c".to_string()),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn single_ampersand_or_bar_is_unexpected() {
+        assert_eq!(
+            tokenize("let x = &;\n").unwrap_err().to_string(),
+            "line 1: unexpected character '&'"
+        );
+        assert_eq!(
+            tokenize("let x = 1;\nlet y = |;\n").unwrap_err().to_string(),
+            "line 2: unexpected character '|'"
+        );
+        assert_eq!(
+            tokenize("&& &").unwrap_err().to_string(),
+            "line 1: unexpected character '&'"
+        );
+        assert_eq!(
+            tokenize("|| |").unwrap_err().to_string(),
+            "line 1: unexpected character '|'"
         );
     }
 
