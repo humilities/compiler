@@ -1,6 +1,6 @@
 //! Monomorphic type inference.
 //!
-//! Integers and booleans are the only types. Each variable, parameter, and
+//! Integers, booleans, and strings are the only types. Each variable, parameter, and
 //! return slot starts unknown and is constrained by how it is used. Constraints
 //! are solved with a union-find, so mutually recursive functions type-check in
 //! one walk. A binding that is still unknown at the end is an error.
@@ -14,6 +14,7 @@ use crate::error::Error;
 enum Concrete {
     Int,
     Bool,
+    Str,
 }
 
 impl Concrete {
@@ -21,6 +22,7 @@ impl Concrete {
         match self {
             Concrete::Int => "an int",
             Concrete::Bool => "a bool",
+            Concrete::Str => "a string",
         }
     }
 }
@@ -159,6 +161,8 @@ struct Checker {
     in_function: bool,
     current_fn: String,
     current_ret: Option<TypeId>,
+    /// Additions whose type was still unknown. Resolved later to int or string.
+    add_sites: Vec<(TypeId, usize)>,
 }
 
 pub(crate) fn check(program: &Program) -> Result<(), Error> {
@@ -184,6 +188,7 @@ impl Checker {
             in_function: false,
             current_fn: String::new(),
             current_ret: None,
+            add_sites: Vec::new(),
         }
     }
 
@@ -332,8 +337,8 @@ impl Checker {
                 self.unify_return(ret, ty, &fname, statement.line)
             }
             StmtKind::Print { value } => {
-                // Print accepts either type. An unknown value stays unknown and
-                // is reported later if nothing else determines it.
+                // Print accepts an int, a bool, or a string. An unknown value
+                // stays unknown and is reported later if nothing else determines it.
                 let _ = self.check_expr(value)?;
                 Ok(())
             }
@@ -361,6 +366,7 @@ impl Checker {
         match &expr.kind {
             ExprKind::Int(_) => Ok(self.fresh_concrete(Concrete::Int)),
             ExprKind::Bool(_) => Ok(self.fresh_concrete(Concrete::Bool)),
+            ExprKind::Str(_) => Ok(self.fresh_concrete(Concrete::Str)),
             ExprKind::Ident(name) => self.lookup_value(name, expr.line),
             ExprKind::Unary { op, expr: inner } => {
                 let ty = self.check_expr(inner)?;
@@ -386,7 +392,8 @@ impl Checker {
         let left_ty = self.check_expr(left)?;
         let right_ty = self.check_expr(right)?;
         match op {
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+            BinaryOp::Add => self.check_add(left_ty, right_ty, line),
+            BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
                 self.infer.demand(
                     left_ty,
                     Concrete::Int,
@@ -456,6 +463,38 @@ impl Checker {
                     format!("the two sides of '{symbol}' have different types")
                 })?;
                 Ok(self.fresh_concrete(Concrete::Bool))
+            }
+        }
+    }
+
+    fn check_add(
+        &mut self,
+        left_ty: TypeId,
+        right_ty: TypeId,
+        line: usize,
+    ) -> Result<TypeId, Error> {
+        self.infer.unify(
+            left_ty,
+            right_ty,
+            line,
+            |left_concrete, right_concrete| {
+                format!(
+                    "the two sides of '+' have different types: the left is {}, the right is {}",
+                    left_concrete.name(),
+                    right_concrete.name()
+                )
+            },
+        )?;
+        match self.infer.concrete_of(left_ty) {
+            Some(Concrete::Int) | Some(Concrete::Str) => Ok(left_ty),
+            Some(Concrete::Bool) => Err(Error::at(
+                line,
+                "'+' requires an int or a string, found a bool",
+            )),
+            // A later call can still decide between int and string.
+            None => {
+                self.add_sites.push((left_ty, line));
+                Ok(left_ty)
             }
         }
     }
@@ -639,6 +678,24 @@ impl Checker {
     }
 
     fn finish(&mut self) -> Result<(), Error> {
+        let add_sites = self.add_sites.clone();
+        for (ty, line) in add_sites {
+            match self.infer.concrete_of(ty) {
+                Some(Concrete::Int) | Some(Concrete::Str) => {}
+                Some(Concrete::Bool) => {
+                    return Err(Error::at(
+                        line,
+                        "'+' requires an int or a string, found a bool",
+                    ));
+                }
+                None => {
+                    return Err(Error::at(
+                        line,
+                        "could not determine the type of '+'; both sides must be ints or strings",
+                    ));
+                }
+            }
+        }
         let names = self.order.clone();
         for name in names {
             let (params, ret, sig_line, sig_name) = {
@@ -725,7 +782,7 @@ mod tests {
         let err = check_src("print(1 + true);\n").unwrap_err();
         assert_eq!(
             err.to_string(),
-            "line 1: the right side of '+' must be an int, found a bool"
+            "line 1: the two sides of '+' have different types: the left is an int, the right is a bool"
         );
     }
 
@@ -813,7 +870,103 @@ print(either(false, true));
         let err = check_src("print((true && false) + 1);\n").unwrap_err();
         assert_eq!(
             err.to_string(),
-            "line 1: the left side of '+' must be an int, found a bool"
+            "line 1: the two sides of '+' have different types: the left is a bool, the right is an int"
+        );
+    }
+
+    #[test]
+    fn checks_strings() {
+        check_src(
+            r#"
+print("kite");
+let message = "kite";
+print(message);
+print("a" + "b");
+print(("a" + "b") == "ab");
+print("a" == "a");
+print("a" != "b");
+print((1 + 2) == 3);
+"#,
+        )
+        .unwrap();
+
+        check_src(
+            r#"
+fn join(a, b) {
+  return a + b;
+}
+print(join("hello", "world"));
+"#,
+        )
+        .unwrap();
+
+        check_src(
+            r#"
+fn join(a, b) {
+  return a + b;
+}
+print(join("a", "b") == "ab");
+"#,
+        )
+        .unwrap();
+
+        check_src(
+            r#"
+fn add(a, b) {
+  return a + b;
+}
+print(add(1, 2));
+"#,
+        )
+        .unwrap();
+
+        check_src(
+            r#"
+fn add(a, b) {
+  return a + b;
+}
+print(add(1, 2) == 3);
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            check_src("print(\"a\" + 1);\n").unwrap_err().to_string(),
+            "line 1: the two sides of '+' have different types: the left is a string, the right is an int"
+        );
+        assert_eq!(
+            check_src("print(true + false);\n").unwrap_err().to_string(),
+            "line 1: '+' requires an int or a string, found a bool"
+        );
+        assert_eq!(
+            check_src("print(\"a\" - \"b\");\n").unwrap_err().to_string(),
+            "line 1: the left side of '-' must be an int, found a string"
+        );
+        assert_eq!(
+            check_src("print(\"a\" < \"b\");\n").unwrap_err().to_string(),
+            "line 1: the left side of '<' must be an int, found a string"
+        );
+        assert_eq!(
+            check_src("if \"x\" {\n  print(1);\n}\n")
+                .unwrap_err()
+                .to_string(),
+            "line 1: 'if' condition must be a bool, found a string"
+        );
+        assert_eq!(
+            check_src("print(\"a\" == 1);\n").unwrap_err().to_string(),
+            "line 1: the two sides of '==' have different types: the left is a string, the right is an int"
+        );
+        assert_eq!(
+            check_src("fn f(a, b) {\n  return a + b;\n}\nprint(f(true, false));\n")
+                .unwrap_err()
+                .to_string(),
+            "line 2: '+' requires an int or a string, found a bool"
+        );
+        assert_eq!(
+            check_src("fn f(a, b) {\n  return a + b;\n}\n")
+                .unwrap_err()
+                .to_string(),
+            "line 2: could not determine the type of '+'; both sides must be ints or strings"
         );
     }
 
