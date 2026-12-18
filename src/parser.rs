@@ -20,7 +20,7 @@
 //! factor      = unary { ( "*" | "/" ) unary } ;
 //! unary       = ( "-" | "!" ) unary | call ;
 //! call        = primary [ "(" [ expression { "," expression } ] ")" ] ;
-//! primary     = integer | "true" | "false" | ident | "(" expression ")" ;
+//! primary     = integer | string | "true" | "false" | ident | "(" expression ")" ;
 //! ```
 //!
 //! A second operator at the equality or comparison level is a syntax error.
@@ -383,6 +383,11 @@ impl Parser<'_> {
                 let value = *value;
                 self.advance();
                 Ok(Expr::int(value, token.line))
+            }
+            TokenKind::Str(value) => {
+                let value = value.clone();
+                self.advance();
+                Ok(Expr::str(value, token.line))
             }
             TokenKind::True => {
                 self.advance();
@@ -780,6 +785,66 @@ print(fib(n));
         assert_eq!(err.to_string(), "line 1: unexpected character '&'");
         let err = tokenize("print(true | false);\n").unwrap_err();
         assert_eq!(err.to_string(), "line 1: unexpected character '|'");
+    }
+
+    #[test]
+    fn parses_string_literals() {
+        let source = "\
+fn greet(name) {
+  return name;
+}
+let hi = \"hello\" + \" \" + \"world\";
+print(greet(\"kite\"));
+print(hi == \"hello world\");
+";
+        let program = parse_src(source).unwrap();
+        let StmtKind::Let { name, value } = &program.statements[0].kind else {
+            panic!("expected let");
+        };
+        assert_eq!(name, "hi");
+        let ExprKind::Binary {
+            op: BinaryOp::Add,
+            left,
+            right,
+        } = &value.kind
+        else {
+            panic!("expected concatenation, got {value:?}");
+        };
+        assert!(matches!(right.kind, ExprKind::Str(ref text) if text == "world"));
+        let ExprKind::Binary {
+            op: BinaryOp::Add,
+            left,
+            right,
+        } = &left.kind
+        else {
+            panic!("expected nested concatenation, got {left:?}");
+        };
+        assert!(matches!(left.kind, ExprKind::Str(ref text) if text == "hello"));
+        assert!(matches!(right.kind, ExprKind::Str(ref text) if text == " "));
+
+        let StmtKind::Print { value } = &program.statements[1].kind else {
+            panic!("expected print");
+        };
+        let ExprKind::Call { name, args } = &value.kind else {
+            panic!("expected call, got {value:?}");
+        };
+        assert_eq!(name, "greet");
+        assert_eq!(args.len(), 1);
+        assert!(matches!(args[0].kind, ExprKind::Str(ref text) if text == "kite"));
+
+        let StmtKind::Print { value } = &program.statements[2].kind else {
+            panic!("expected print");
+        };
+        let ExprKind::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } = &value.kind
+        else {
+            panic!("expected equality, got {value:?}");
+        };
+        assert!(matches!(left.kind, ExprKind::Ident(ref name) if name == "hi"));
+        assert!(matches!(right.kind, ExprKind::Str(ref text) if text == "hello world"));
     }
 
     #[test]

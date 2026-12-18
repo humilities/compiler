@@ -64,6 +64,7 @@ pub struct Expr {
 pub enum ExprKind {
     Int(i64),
     Bool(bool),
+    Str(String),
     Ident(String),
     Unary {
         op: UnaryOp,
@@ -139,6 +140,13 @@ impl Expr {
     pub(crate) fn ident(name: String, line: usize) -> Self {
         Self {
             kind: ExprKind::Ident(name),
+            line,
+        }
+    }
+
+    pub(crate) fn str(value: String, line: usize) -> Self {
+        Self {
+            kind: ExprKind::Str(value),
             line,
         }
     }
