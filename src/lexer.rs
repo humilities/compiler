@@ -49,6 +49,7 @@ impl<'a> Lexer<'a> {
                 '>' => self.choice('=', TokenKind::GtEq, TokenKind::Gt),
                 '&' => self.both('&', TokenKind::And)?,
                 '|' => self.both('|', TokenKind::Or)?,
+                '"' => self.string()?,
                 c if c.is_ascii_digit() => self.number()?,
                 c if is_ident_start(c) => self.identifier(),
                 c => {
@@ -90,6 +91,34 @@ impl<'a> Lexer<'a> {
             Ok(kind)
         } else {
             Err(Error::at(line, format!("unexpected character '{first}'")))
+        }
+    }
+
+    fn string(&mut self) -> Result<TokenKind, Error> {
+        let line = self.line;
+        self.advance();
+        let mut value = String::new();
+        loop {
+            match self.advance() {
+                None | Some('\n' | '\r') => {
+                    return Err(Error::at(line, "unterminated string"));
+                }
+                Some('"') => return Ok(TokenKind::Str(value)),
+                Some('\\') => match self.advance() {
+                    None | Some('\n' | '\r') => {
+                        return Err(Error::at(line, "unterminated string"));
+                    }
+                    Some('n') => value.push('\n'),
+                    Some('t') => value.push('\t'),
+                    Some('r') => value.push('\r'),
+                    Some('\\') => value.push('\\'),
+                    Some('"') => value.push('"'),
+                    Some(other) => {
+                        return Err(Error::at(line, format!("unknown escape '\\{other}'")));
+                    }
+                },
+                Some(ch) => value.push(ch),
+            }
         }
     }
 
@@ -291,6 +320,47 @@ mod tests {
         assert_eq!(
             tokenize("|| |").unwrap_err().to_string(),
             "line 1: unexpected character '|'"
+        );
+    }
+
+    #[test]
+    fn string_literals() {
+        assert_eq!(TokenKind::Str("hi".to_string()).label(), "string");
+        assert_eq!(
+            kinds("\"\""),
+            vec![TokenKind::Str(String::new()), TokenKind::Eof]
+        );
+        assert_eq!(
+            kinds("\"hello\""),
+            vec![TokenKind::Str("hello".to_string()), TokenKind::Eof]
+        );
+        assert_eq!(
+            kinds("\"\\n\\t\\r\\\\\\\"\""),
+            vec![TokenKind::Str("\n\t\r\\\"".to_string()), TokenKind::Eof]
+        );
+    }
+
+    #[test]
+    fn unknown_string_escape_names_the_line() {
+        let err = tokenize("let s = \"ok\";\nlet t = \"\\q\";\n").unwrap_err();
+        assert_eq!(err.to_string(), "line 2: unknown escape '\\q'");
+    }
+
+    #[test]
+    fn unterminated_string_names_the_line() {
+        assert_eq!(
+            tokenize("\"abc").unwrap_err().to_string(),
+            "line 1: unterminated string"
+        );
+        assert_eq!(
+            tokenize("let s = 1;\nlet t = \"abc\n\";\n")
+                .unwrap_err()
+                .to_string(),
+            "line 2: unterminated string"
+        );
+        assert_eq!(
+            tokenize("\"abc\rdef\"").unwrap_err().to_string(),
+            "line 1: unterminated string"
         );
     }
 

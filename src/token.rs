@@ -10,6 +10,7 @@ pub struct Token {
 pub enum TokenKind {
     Ident(String),
     Int(i64),
+    Str(String),
     Fn,
     Let,
     If,
@@ -48,6 +49,7 @@ impl TokenKind {
         match self {
             TokenKind::Ident(name) => format!("'{name}'"),
             TokenKind::Int(value) => format!("the number {value}"),
+            TokenKind::Str(_) => "string".to_string(),
             TokenKind::Fn => "'fn'".to_string(),
             TokenKind::Let => "'let'".to_string(),
             TokenKind::If => "'if'".to_string(),
