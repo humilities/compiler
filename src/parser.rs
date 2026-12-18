@@ -11,7 +11,9 @@
 //!             | "return" expression ";"
 //!             | "print" "(" expression ")" ";"
 //!             | expression ";" ;
-//! expression  = equality ;
+//! expression  = or ;
+//! or          = and { "||" and } ;
+//! and         = equality { "&&" equality } ;
 //! equality    = comparison [ ( "==" | "!=" ) comparison ] ;
 //! comparison  = term [ ( "<" | "<=" | ">" | ">=" ) term ] ;
 //! term        = factor { ( "+" | "-" ) factor } ;
@@ -22,6 +24,7 @@
 //! ```
 //!
 //! A second operator at the equality or comparison level is a syntax error.
+//! `||` and `&&` associate to the left. A single `&` or `|` is not an operator.
 
 use crate::ast::{BinaryOp, Expr, ExprKind, Function, Param, Program, Stmt, StmtKind, UnaryOp};
 use crate::error::Error;
@@ -260,7 +263,25 @@ impl Parser<'_> {
     }
 
     fn expression(&mut self) -> Result<Expr, Error> {
-        self.equality()
+        self.or()
+    }
+
+    fn or(&mut self) -> Result<Expr, Error> {
+        let mut expr = self.and()?;
+        while let Some((op, line)) = self.eat_or() {
+            let right = self.and()?;
+            expr = Expr::binary(op, expr, right, line);
+        }
+        Ok(expr)
+    }
+
+    fn and(&mut self) -> Result<Expr, Error> {
+        let mut expr = self.equality()?;
+        while let Some((op, line)) = self.eat_and() {
+            let right = self.equality()?;
+            expr = Expr::binary(op, expr, right, line);
+        }
+        Ok(expr)
     }
 
     fn equality(&mut self) -> Result<Expr, Error> {
@@ -404,6 +425,24 @@ impl Parser<'_> {
             )),
             TokenKind::Else => Err(Error::at(token.line, "else has no matching if")),
             _ => Err(self.expected("an expression")),
+        }
+    }
+
+    fn eat_or(&mut self) -> Option<(BinaryOp, usize)> {
+        let line = self.peek().line;
+        if self.eat(|kind| matches!(kind, TokenKind::Or)) {
+            Some((BinaryOp::Or, line))
+        } else {
+            None
+        }
+    }
+
+    fn eat_and(&mut self) -> Option<(BinaryOp, usize)> {
+        let line = self.peek().line;
+        if self.eat(|kind| matches!(kind, TokenKind::And)) {
+            Some((BinaryOp::And, line))
+        } else {
+            None
         }
     }
 
@@ -633,6 +672,114 @@ print(fib(n));
             err.to_string(),
             "line 1: this operator cannot be chained. Write two separate comparisons"
         );
+    }
+
+    #[test]
+    fn or_is_looser_than_and_and_and_is_looser_than_equality() {
+        let program = parse_src("print(true || false && 1 == 1);\n").unwrap();
+        let StmtKind::Print { value } = &program.statements[0].kind else {
+            panic!("expected print");
+        };
+        let ExprKind::Binary {
+            op: BinaryOp::Or,
+            left,
+            right,
+        } = &value.kind
+        else {
+            panic!("expected ||, got {value:?}");
+        };
+        assert!(matches!(left.kind, ExprKind::Bool(true)));
+        let ExprKind::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } = &right.kind
+        else {
+            panic!("expected &&, got {right:?}");
+        };
+        assert!(matches!(left.kind, ExprKind::Bool(false)));
+        let ExprKind::Binary {
+            op: BinaryOp::Eq, ..
+        } = &right.kind
+        else {
+            panic!("expected ==, got {right:?}");
+        };
+    }
+
+    #[test]
+    fn and_on_the_left_of_or_still_binds_tighter() {
+        let program = parse_src("print(1 == 2 && 3 == 4 || 5 == 6);\n").unwrap();
+        let StmtKind::Print { value } = &program.statements[0].kind else {
+            panic!("expected print");
+        };
+        let ExprKind::Binary {
+            op: BinaryOp::Or,
+            left,
+            right,
+        } = &value.kind
+        else {
+            panic!("expected ||, got {value:?}");
+        };
+        assert!(matches!(
+            left.kind,
+            ExprKind::Binary {
+                op: BinaryOp::And,
+                ..
+            }
+        ));
+        assert!(matches!(
+            right.kind,
+            ExprKind::Binary {
+                op: BinaryOp::Eq,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn logical_operators_associate_left() {
+        let program = parse_src("print(true || false || true && false && true);\n").unwrap();
+        let StmtKind::Print { value } = &program.statements[0].kind else {
+            panic!("expected print");
+        };
+        let ExprKind::Binary {
+            op: BinaryOp::Or,
+            left,
+            right,
+        } = &value.kind
+        else {
+            panic!("expected ||, got {value:?}");
+        };
+        assert!(matches!(
+            left.kind,
+            ExprKind::Binary {
+                op: BinaryOp::Or,
+                ..
+            }
+        ));
+        let ExprKind::Binary {
+            op: BinaryOp::And,
+            left,
+            ..
+        } = &right.kind
+        else {
+            panic!("expected &&, got {right:?}");
+        };
+        assert!(matches!(
+            left.kind,
+            ExprKind::Binary {
+                op: BinaryOp::And,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_single_ampersand_or_bar_is_a_syntax_error() {
+        let err = tokenize("print(true & false);\n").unwrap_err();
+        assert_eq!(err.to_string(), "line 1: unexpected character '&'");
+        let err = tokenize("print(true | false);\n").unwrap_err();
+        assert_eq!(err.to_string(), "line 1: unexpected character '|'");
     }
 
     #[test]

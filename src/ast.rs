@@ -98,6 +98,8 @@ pub enum BinaryOp {
     Le,
     Gt,
     Ge,
+    And,
+    Or,
 }
 
 impl BinaryOp {
@@ -113,6 +115,8 @@ impl BinaryOp {
             BinaryOp::Le => "<=",
             BinaryOp::Gt => ">",
             BinaryOp::Ge => ">=",
+            BinaryOp::And => "&&",
+            BinaryOp::Or => "||",
         }
     }
 }
