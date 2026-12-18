@@ -2,7 +2,8 @@
 //!
 //! Locals live in numbered slots in the call frame. Block scope is tracked
 //! here only so a name can be reused after its block ends; the virtual machine
-//! keeps one slot array sized to the high-water mark.
+//! keeps one slot array sized to the high-water mark. A short-circuit
+//! expression borrows one slot past the named locals for the bool it duplicates.
 
 use std::collections::HashMap;
 
@@ -180,11 +181,15 @@ impl Compiler {
                 };
                 self.emit(opcode, expr.line);
             }
-            ExprKind::Binary { op, left, right } => {
-                self.compile_expr(left)?;
-                self.compile_expr(right)?;
-                self.emit(binary_op(*op), expr.line);
-            }
+            ExprKind::Binary { op, left, right } => match *op {
+                BinaryOp::And => self.compile_and(left, right, expr.line)?,
+                BinaryOp::Or => self.compile_or(left, right, expr.line)?,
+                op => {
+                    self.compile_expr(left)?;
+                    self.compile_expr(right)?;
+                    self.emit(binary_op(op), expr.line);
+                }
+            },
             ExprKind::Call { name, args } => {
                 for arg in args {
                     self.compile_expr(arg)?;
@@ -282,6 +287,51 @@ impl Compiler {
         self.emit(Op::Jump(offset), line);
         Ok(())
     }
+
+    /// `left && right`. `JumpIfFalse` pops, so the left bool is duplicated first.
+    /// False jumps to the end and that copy is the result. True pops the other
+    /// copy and the right side's bool is the result.
+    fn compile_and(&mut self, left: &Expr, right: &Expr, line: usize) -> Result<(), Error> {
+        self.compile_expr(left)?;
+        self.duplicate(line)?;
+        let end = self.emit_jump(true, line);
+        self.emit(Op::Pop, line);
+        self.compile_expr(right)?;
+        self.patch_jump(end)?;
+        Ok(())
+    }
+
+    /// `left || right`. True jumps to the end and that copy is the result.
+    /// False pops the other copy and the right side's bool is the result.
+    fn compile_or(&mut self, left: &Expr, right: &Expr, line: usize) -> Result<(), Error> {
+        self.compile_expr(left)?;
+        self.duplicate(line)?;
+        let to_right = self.emit_jump(true, line);
+        let end = self.emit_jump(false, line);
+        self.patch_jump(to_right)?;
+        self.emit(Op::Pop, line);
+        self.compile_expr(right)?;
+        self.patch_jump(end)?;
+        Ok(())
+    }
+
+    /// Store the top value and push two copies. One feeds `JumpIfFalse`; the
+    /// other stays when that value decides the expression. The slot sits just
+    /// past the named locals and is dead when this expression finishes.
+    fn duplicate(&mut self, line: usize) -> Result<(), Error> {
+        if self.locals.len() > u16::MAX as usize {
+            return Err(Error::at(
+                line,
+                "this function has too many local variables",
+            ));
+        }
+        let slot = self.locals.len() as u16;
+        self.max_slots = self.max_slots.max(self.locals.len() + 1);
+        self.emit(Op::SetLocal(slot), line);
+        self.emit(Op::GetLocal(slot), line);
+        self.emit(Op::GetLocal(slot), line);
+        Ok(())
+    }
 }
 
 fn binary_op(op: BinaryOp) -> Op {
@@ -296,6 +346,9 @@ fn binary_op(op: BinaryOp) -> Op {
         BinaryOp::Le => Op::Le,
         BinaryOp::Gt => Op::Gt,
         BinaryOp::Ge => Op::Ge,
+        BinaryOp::And | BinaryOp::Or => {
+            unreachable!("&& and || are lowered to jumps")
+        }
     }
 }
 
@@ -343,6 +396,96 @@ fn fib(n) {
         assert_eq!(fib.arity, 1);
         assert!(fib.code.iter().any(|instr| instr.op == Op::Call(1)));
         assert!(fib.code.iter().any(|instr| instr.op == Op::Return));
+    }
+
+    #[test]
+    fn short_circuit_skips_the_side_that_does_not_decide() {
+        let ops = main_ops("print(false && (1 / 0 == 0));\n");
+        assert_eq!(
+            ops,
+            vec![
+                Op::PushBool(false),
+                Op::SetLocal(0),
+                Op::GetLocal(0),
+                Op::GetLocal(0),
+                Op::JumpIfFalse(6),
+                Op::Pop,
+                Op::PushInt(1),
+                Op::PushInt(0),
+                Op::Div,
+                Op::PushInt(0),
+                Op::Eq,
+                Op::Print,
+                Op::Halt,
+            ]
+        );
+        let div_at = ops.iter().position(|op| *op == Op::Div).unwrap();
+        let Op::JumpIfFalse(offset) = ops[4] else {
+            panic!("expected the false jump");
+        };
+        assert!(4 + 1 + offset as usize > div_at);
+
+        let source = "fn boom() {\n  return 1 / 0 == 0;\n}\nprint(true || boom());\n";
+        let ops = main_ops(source);
+        assert_eq!(
+            ops,
+            vec![
+                Op::PushBool(true),
+                Op::SetLocal(0),
+                Op::GetLocal(0),
+                Op::GetLocal(0),
+                Op::JumpIfFalse(1),
+                Op::Jump(2),
+                Op::Pop,
+                Op::Call(1),
+                Op::Print,
+                Op::Halt,
+            ]
+        );
+        let call_at = ops.iter().position(|op| matches!(op, Op::Call(_))).unwrap();
+        let Op::Jump(offset) = ops[5] else {
+            panic!("expected the true jump");
+        };
+        assert!(5 + 1 + offset as usize > call_at);
+
+        assert_eq!(
+            crate::run("print(false && (1 / 0 == 0));\n").unwrap(),
+            vec!["false"]
+        );
+        assert_eq!(crate::run(source).unwrap(), vec!["true"]);
+        assert_eq!(
+            crate::run("print(true && (1 / 0 == 0));\n")
+                .unwrap_err()
+                .to_string(),
+            "line 1: division by zero"
+        );
+        assert_eq!(
+            crate::run("fn boom() {\n  return 1 / 0 == 0;\n}\nprint(false || boom());\n")
+                .unwrap_err()
+                .to_string(),
+            "line 2: division by zero"
+        );
+        assert_eq!(
+            crate::run(
+                "\
+let go = false;
+print(go && (1 / 0 == 0));
+print(go);
+print(true || false && (1 / 0 == 0));
+"
+            )
+            .unwrap(),
+            vec!["false", "false", "true"]
+        );
+    }
+
+    fn main_ops(source: &str) -> Vec<Op> {
+        let program = crate::compile_source(source).unwrap();
+        program.functions[0]
+            .code
+            .iter()
+            .map(|instr| instr.op)
+            .collect()
     }
 
     #[test]

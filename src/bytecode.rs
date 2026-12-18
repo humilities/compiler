@@ -20,6 +20,9 @@ pub enum Op {
     Print,
     /// Add this offset to the instruction pointer after it has moved past this instruction.
     Jump(i32),
+    /// Pop a bool. If it is false, add this offset the same way `Jump` does.
+    /// `&&` and `||` are not opcodes. The compiler lowers them to `Jump` and
+    /// `JumpIfFalse` and leaves the bool that decided the expression.
     JumpIfFalse(i32),
     GetLocal(u16),
     SetLocal(u16),
