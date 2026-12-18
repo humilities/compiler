@@ -416,6 +416,21 @@ impl Checker {
                 )?;
                 Ok(self.fresh_concrete(Concrete::Bool))
             }
+            BinaryOp::And | BinaryOp::Or => {
+                self.infer.demand(
+                    left_ty,
+                    Concrete::Bool,
+                    left.line,
+                    &format!("the left side of '{}' must be a bool", op.symbol()),
+                )?;
+                self.infer.demand(
+                    right_ty,
+                    Concrete::Bool,
+                    right.line,
+                    &format!("the right side of '{}' must be a bool", op.symbol()),
+                )?;
+                Ok(self.fresh_concrete(Concrete::Bool))
+            }
             BinaryOp::Eq | BinaryOp::Ne => {
                 match (
                     self.infer.concrete_of(left_ty),
@@ -746,6 +761,59 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "line 1: function 'f' can finish without returning a value"
+        );
+    }
+
+    #[test]
+    fn checks_boolean_and_or() {
+        check_src(
+            "\
+fn both(a, b) {
+  if a && b {
+    return 1;
+  }
+  return 0;
+}
+fn either(a, b) {
+  if a || b {
+    return 1;
+  }
+  return 0;
+}
+print(both(true, false));
+print(either(false, true));
+",
+        )
+        .unwrap();
+
+        let err = check_src("print(1 && true);\n").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "line 1: the left side of '&&' must be a bool, found an int"
+        );
+
+        let err = check_src("print(false && 1);\n").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "line 1: the right side of '&&' must be a bool, found an int"
+        );
+
+        let err = check_src("print(1 || false);\n").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "line 1: the left side of '||' must be a bool, found an int"
+        );
+
+        let err = check_src("print(true || 1);\n").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "line 1: the right side of '||' must be a bool, found an int"
+        );
+
+        let err = check_src("print((true && false) + 1);\n").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "line 1: the left side of '+' must be an int, found a bool"
         );
     }
 
