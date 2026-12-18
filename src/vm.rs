@@ -6,10 +6,11 @@ use crate::error::Error;
 
 const MAX_FRAMES: usize = 1024;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Value {
     Int(i64),
     Bool(bool),
+    Str(String),
 }
 
 struct Frame {
@@ -70,7 +71,19 @@ impl Machine<'_> {
         match instr.op {
             Op::PushInt(value) => self.stack.push(Value::Int(value)),
             Op::PushBool(value) => self.stack.push(Value::Bool(value)),
-            Op::Add | Op::Sub | Op::Mul | Op::Div => self.arith(instr.op, line)?,
+            Op::PushStr(index) => {
+                let value = self
+                    .program
+                    .strings
+                    .get(index as usize)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::at(line, "internal error: string pool index is out of range")
+                    })?;
+                self.stack.push(Value::Str(value));
+            }
+            Op::Add => self.add(line)?,
+            Op::Sub | Op::Mul | Op::Div => self.arith(instr.op, line)?,
             Op::Neg => {
                 let value = self.pop_int(line)?;
                 let value = value
@@ -135,6 +148,28 @@ impl Machine<'_> {
         Ok(())
     }
 
+    fn add(&mut self, line: usize) -> Result<(), Error> {
+        let right = self.pop(line)?;
+        let left = self.pop(line)?;
+        let value = match (left, right) {
+            (Value::Int(left), Value::Int(right)) => {
+                let value = left
+                    .checked_add(right)
+                    .ok_or_else(|| Error::at(line, "integer overflow"))?;
+                Value::Int(value)
+            }
+            (Value::Str(left), Value::Str(right)) => Value::Str(left + &right),
+            _ => {
+                return Err(Error::at(
+                    line,
+                    "internal error: added values that are not both ints or both strings",
+                ))
+            }
+        };
+        self.stack.push(value);
+        Ok(())
+    }
+
     fn arith(&mut self, op: Op, line: usize) -> Result<(), Error> {
         let right = self.pop_int(line)?;
         let left = self.pop_int(line)?;
@@ -142,7 +177,6 @@ impl Machine<'_> {
             return Err(Error::at(line, "division by zero"));
         }
         let value = match op {
-            Op::Add => left.checked_add(right),
             Op::Sub => left.checked_sub(right),
             Op::Mul => left.checked_mul(right),
             Op::Div => left.checked_div(right),
@@ -164,6 +198,7 @@ impl Machine<'_> {
         let equal = match (left, right) {
             (Value::Int(left), Value::Int(right)) => left == right,
             (Value::Bool(left), Value::Bool(right)) => left == right,
+            (Value::Str(left), Value::Str(right)) => left == right,
             _ => {
                 return Err(Error::at(
                     line,
@@ -229,7 +264,7 @@ impl Machine<'_> {
         frame
             .slots
             .get(slot as usize)
-            .copied()
+            .cloned()
             .ok_or_else(|| Error::at(line, "internal error: local slot is out of range"))
     }
 
@@ -259,7 +294,7 @@ impl Machine<'_> {
     fn pop_int(&mut self, line: usize) -> Result<i64, Error> {
         match self.pop(line)? {
             Value::Int(value) => Ok(value),
-            Value::Bool(_) => Err(Error::at(
+            Value::Bool(_) | Value::Str(_) => Err(Error::at(
                 line,
                 "internal error: expected an int on the stack",
             )),
@@ -269,7 +304,7 @@ impl Machine<'_> {
     fn pop_bool(&mut self, line: usize) -> Result<bool, Error> {
         match self.pop(line)? {
             Value::Bool(value) => Ok(value),
-            Value::Int(_) => Err(Error::at(
+            Value::Int(_) | Value::Str(_) => Err(Error::at(
                 line,
                 "internal error: expected a bool on the stack",
             )),
@@ -289,6 +324,7 @@ fn format_value(value: Value) -> String {
         Value::Int(value) => value.to_string(),
         Value::Bool(true) => "true".to_string(),
         Value::Bool(false) => "false".to_string(),
+        Value::Str(value) => value,
     }
 }
 
@@ -429,6 +465,35 @@ print(inf(1));
 ")
         .unwrap_err();
         assert_eq!(err.to_string(), "line 5: call stack overflow");
+    }
+
+    #[test]
+    fn string_pool_index_out_of_range_is_an_internal_error() {
+        use crate::bytecode::{CompiledFn, CompiledProgram, Instr, Op};
+
+        let program = CompiledProgram {
+            functions: vec![CompiledFn {
+                name: "<main>".to_string(),
+                arity: 0,
+                nslots: 0,
+                code: vec![
+                    Instr {
+                        op: Op::PushStr(1),
+                        line: 2,
+                    },
+                    Instr {
+                        op: Op::Halt,
+                        line: 2,
+                    },
+                ],
+            }],
+            strings: vec!["ok".to_string()],
+        };
+        let err = super::execute(&program).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "line 2: internal error: string pool index is out of range"
+        );
     }
 
     #[test]
