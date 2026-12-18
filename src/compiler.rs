@@ -4,6 +4,8 @@
 //! here only so a name can be reused after its block ends; the virtual machine
 //! keeps one slot array sized to the high-water mark. A short-circuit
 //! expression borrows one slot past the named locals for the bool it duplicates.
+//! String literals are interned in the program constant pool; `PushStr` stores
+//! an index, and `+`, `==`, `!=`, and `print` stay the same instructions.
 
 use std::collections::HashMap;
 
@@ -25,6 +27,7 @@ pub(crate) fn compile(program: &Program) -> Result<CompiledProgram, Error> {
         locals: Vec::new(),
         scope_depth: 0,
         max_slots: 0,
+        strings: Vec::new(),
     };
     let main = compiler.compile_main(&program.statements)?;
     let mut compiled = vec![main];
@@ -33,6 +36,7 @@ pub(crate) fn compile(program: &Program) -> Result<CompiledProgram, Error> {
     }
     Ok(CompiledProgram {
         functions: compiled,
+        strings: compiler.strings,
     })
 }
 
@@ -48,6 +52,8 @@ struct Compiler {
     locals: Vec<Local>,
     scope_depth: i32,
     max_slots: usize,
+    /// Program-wide pool. `reset` does not clear it, so every function shares indices.
+    strings: Vec<String>,
 }
 
 impl Compiler {
@@ -169,6 +175,10 @@ impl Compiler {
         match &expr.kind {
             ExprKind::Int(value) => self.emit(Op::PushInt(*value), expr.line),
             ExprKind::Bool(value) => self.emit(Op::PushBool(*value), expr.line),
+            ExprKind::Str(value) => {
+                let index = self.intern_string(value, expr.line)?;
+                self.emit(Op::PushStr(index), expr.line);
+            }
             ExprKind::Ident(name) => {
                 let slot = self.resolve(name, expr.line)?;
                 self.emit(Op::GetLocal(slot), expr.line);
@@ -332,6 +342,17 @@ impl Compiler {
         self.emit(Op::GetLocal(slot), line);
         Ok(())
     }
+
+    fn intern_string(&mut self, value: &str, line: usize) -> Result<u16, Error> {
+        if let Some(index) = self.strings.iter().position(|existing| existing == value) {
+            return Ok(index as u16);
+        }
+        let Ok(index) = u16::try_from(self.strings.len()) else {
+            return Err(Error::at(line, "too many string constants to compile"));
+        };
+        self.strings.push(value.to_string());
+        Ok(index)
+    }
 }
 
 fn binary_op(op: BinaryOp) -> Op {
@@ -489,11 +510,90 @@ print(true || false && (1 / 0 == 0));
     }
 
     #[test]
+    fn string_literals_are_pooled_and_compared_with_the_existing_ops() {
+        let program = crate::compile_source("print(\"hi\");\n").unwrap();
+        assert_eq!(program.strings, vec!["hi".to_string()]);
+        assert_eq!(
+            main_ops("print(\"hi\");\n"),
+            vec![Op::PushStr(0), Op::Print, Op::Halt]
+        );
+
+        let program = crate::compile_source(
+            "print(\"a\" + \"b\");\nprint(\"a\" == \"b\");\nprint(\"a\" != \"b\");\n",
+        )
+        .unwrap();
+        assert_eq!(program.strings, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(
+            ops_of(&program.functions[0]),
+            vec![
+                Op::PushStr(0),
+                Op::PushStr(1),
+                Op::Add,
+                Op::Print,
+                Op::PushStr(0),
+                Op::PushStr(1),
+                Op::Eq,
+                Op::Print,
+                Op::PushStr(0),
+                Op::PushStr(1),
+                Op::Ne,
+                Op::Print,
+                Op::Halt,
+            ]
+        );
+
+        let program = crate::compile_source(
+            "fn f() {\n  return \"hi\";\n}\nprint(\"hi\");\nprint(\"yo\");\n",
+        )
+        .unwrap();
+        assert_eq!(program.strings, vec!["hi".to_string(), "yo".to_string()]);
+        assert_eq!(
+            ops_of(&program.functions[0]),
+            vec![
+                Op::PushStr(0),
+                Op::Print,
+                Op::PushStr(1),
+                Op::Print,
+                Op::Halt,
+            ]
+        );
+        assert_eq!(
+            ops_of(&program.functions[1]),
+            vec![Op::PushStr(0), Op::Return, Op::MissingReturn]
+        );
+    }
+
+    #[test]
+    fn string_pool_rejects_an_index_that_does_not_fit_in_u16() {
+        let mut compiler = Compiler {
+            functions: HashMap::new(),
+            code: Vec::new(),
+            locals: Vec::new(),
+            scope_depth: 0,
+            max_slots: 0,
+            strings: vec!["kept".to_string()],
+        };
+        compiler
+            .strings
+            .resize(u16::MAX as usize + 1, "pad".to_string());
+        assert_eq!(compiler.intern_string("kept", 1).unwrap(), 0);
+        let err = compiler.intern_string("more", 9).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "line 9: too many string constants to compile"
+        );
+    }
+
+    fn ops_of(function: &CompiledFn) -> Vec<Op> {
+        function.code.iter().map(|instr| instr.op).collect()
+    }
+
+    #[test]
     fn type_errors_are_reported_before_code_generation() {
         let err = crate::compile_source("print(1 + true);\n").unwrap_err();
         assert_eq!(
             err.to_string(),
-            "line 1: the right side of '+' must be an int, found a bool"
+            "line 1: the two sides of '+' have different types: the left is an int, the right is a bool"
         );
     }
 }

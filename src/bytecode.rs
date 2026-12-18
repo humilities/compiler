@@ -4,6 +4,8 @@
 pub enum Op {
     PushInt(i64),
     PushBool(bool),
+    /// Index into [`CompiledProgram::strings`]. The text stays in that pool so `Op` stays `Copy`.
+    PushStr(u16),
     Add,
     Sub,
     Mul,
@@ -53,4 +55,6 @@ pub struct CompiledFn {
 pub struct CompiledProgram {
     /// Index 0 is the synthetic top-level function. User functions follow in source order.
     pub functions: Vec<CompiledFn>,
+    /// String constants. `Op::PushStr` indexes this pool. Identical literals share one index.
+    pub strings: Vec<String>,
 }
