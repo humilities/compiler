@@ -473,18 +473,14 @@ impl Checker {
         right_ty: TypeId,
         line: usize,
     ) -> Result<TypeId, Error> {
-        self.infer.unify(
-            left_ty,
-            right_ty,
-            line,
-            |left_concrete, right_concrete| {
+        self.infer
+            .unify(left_ty, right_ty, line, |left_concrete, right_concrete| {
                 format!(
                     "the two sides of '+' have different types: the left is {}, the right is {}",
                     left_concrete.name(),
                     right_concrete.name()
                 )
-            },
-        )?;
+            })?;
         match self.infer.concrete_of(left_ty) {
             Some(Concrete::Int) | Some(Concrete::Str) => Ok(left_ty),
             Some(Concrete::Bool) => Err(Error::at(
@@ -939,11 +935,15 @@ print(add(1, 2) == 3);
             "line 1: '+' requires an int or a string, found a bool"
         );
         assert_eq!(
-            check_src("print(\"a\" - \"b\");\n").unwrap_err().to_string(),
+            check_src("print(\"a\" - \"b\");\n")
+                .unwrap_err()
+                .to_string(),
             "line 1: the left side of '-' must be an int, found a string"
         );
         assert_eq!(
-            check_src("print(\"a\" < \"b\");\n").unwrap_err().to_string(),
+            check_src("print(\"a\" < \"b\");\n")
+                .unwrap_err()
+                .to_string(),
             "line 1: the left side of '<' must be an int, found a string"
         );
         assert_eq!(

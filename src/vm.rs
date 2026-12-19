@@ -1,5 +1,8 @@
-//! Stack virtual machine. Calls use an explicit frame stack, so kite recursion
-//! does not consume Rust's call stack. Frames are capped at [`MAX_FRAMES`].
+//! Stack virtual machine. Calls use an explicit frame stack over one shared
+//! value stack, so kite recursion neither consumes Rust's call stack nor
+//! allocates a fresh slots buffer per call. Frames are capped at [`MAX_FRAMES`].
+
+use std::rc::Rc;
 
 use crate::bytecode::{CompiledProgram, Instr, Op};
 use crate::error::Error;
@@ -10,17 +13,20 @@ const MAX_FRAMES: usize = 1024;
 enum Value {
     Int(i64),
     Bool(bool),
-    Str(String),
+    /// Reference-counted so `PushStr`, `GetLocal`, and `SetLocal` avoid string copies.
+    Str(Rc<str>),
 }
 
 struct Frame {
     func: usize,
     ip: usize,
-    slots: Vec<Value>,
+    /// Index in [`Machine::stack`] where this frame's local slot 0 (or arg 0) begins.
+    bp: usize,
 }
 
 struct Machine<'a> {
     program: &'a CompiledProgram,
+    strings: Vec<Rc<str>>,
     frames: Vec<Frame>,
     stack: Vec<Value>,
     output: Vec<String>,
@@ -30,14 +36,21 @@ pub(crate) fn execute(program: &CompiledProgram) -> Result<Vec<String>, Error> {
     if program.functions.is_empty() {
         return Ok(Vec::new());
     }
+    let strings = program
+        .strings
+        .iter()
+        .map(|s| Rc::from(s.as_str()))
+        .collect();
+    let main_slots = program.functions[0].nslots;
     let mut machine = Machine {
         program,
+        strings,
         frames: vec![Frame {
             func: 0,
             ip: 0,
-            slots: vec![Value::Int(0); program.functions[0].nslots],
+            bp: 0,
         }],
-        stack: Vec::new(),
+        stack: vec![Value::Int(0); main_slots],
         output: Vec::new(),
     };
     machine.run()?;
@@ -72,14 +85,9 @@ impl Machine<'_> {
             Op::PushInt(value) => self.stack.push(Value::Int(value)),
             Op::PushBool(value) => self.stack.push(Value::Bool(value)),
             Op::PushStr(index) => {
-                let value = self
-                    .program
-                    .strings
-                    .get(index as usize)
-                    .cloned()
-                    .ok_or_else(|| {
-                        Error::at(line, "internal error: string pool index is out of range")
-                    })?;
+                let value = self.strings.get(index as usize).cloned().ok_or_else(|| {
+                    Error::at(line, "internal error: string pool index is out of range")
+                })?;
                 self.stack.push(Value::Str(value));
             }
             Op::Add => self.add(line)?,
@@ -123,14 +131,15 @@ impl Machine<'_> {
             Op::Call(index) => self.call(index, line)?,
             Op::Return => {
                 let value = self.pop(line)?;
-                self.frames.pop();
+                let finished = self.frames.pop().expect("a frame is running");
                 if self.frames.is_empty() {
                     return Err(Error::at(line, "internal error: return from the top level"));
                 }
+                self.stack.truncate(finished.bp);
                 self.stack.push(value);
             }
             Op::Halt => {
-                if !self.stack.is_empty() {
+                if self.stack.len() != self.program.functions[0].nslots {
                     return Err(Error::plain(
                         "internal error: stack was not empty when the program ended",
                     ));
@@ -138,7 +147,7 @@ impl Machine<'_> {
                 self.frames.clear();
             }
             Op::MissingReturn => {
-                let name = self.current_name();
+                let name = self.current_name().to_string();
                 return Err(Error::at(
                     line,
                     format!("function '{name}' ended without returning a value"),
@@ -158,7 +167,18 @@ impl Machine<'_> {
                     .ok_or_else(|| Error::at(line, "integer overflow"))?;
                 Value::Int(value)
             }
-            (Value::Str(left), Value::Str(right)) => Value::Str(left + &right),
+            (Value::Str(left), Value::Str(right)) => {
+                if left.is_empty() {
+                    Value::Str(right)
+                } else if right.is_empty() {
+                    Value::Str(left)
+                } else {
+                    let mut combined = String::with_capacity(left.len() + right.len());
+                    combined.push_str(&left);
+                    combined.push_str(&right);
+                    Value::Str(Rc::from(combined))
+                }
+            }
             _ => {
                 return Err(Error::at(
                     line,
@@ -240,37 +260,51 @@ impl Machine<'_> {
         };
         let arity = function.arity;
         let nslots = function.nslots;
-        if nslots < arity || self.stack.len() < arity {
+        let caller_base = self.operand_base();
+        if nslots < arity || self.stack.len() < caller_base.saturating_add(arity) {
             return Err(Error::at(line, "internal error: missing arguments"));
         }
         if self.frames.len() >= MAX_FRAMES {
             return Err(Error::at(line, "call stack overflow"));
         }
-        let args = self.stack.split_off(self.stack.len() - arity);
-        let mut slots = vec![Value::Int(0); nslots];
-        for (slot, arg) in args.into_iter().enumerate() {
-            slots[slot] = arg;
-        }
+        let bp = self.stack.len() - arity;
+        self.stack.resize(bp + nslots, Value::Int(0));
         self.frames.push(Frame {
             func: callee,
             ip: 0,
-            slots,
+            bp,
         });
         Ok(())
     }
 
     fn read_local(&self, slot: u16, line: usize) -> Result<Value, Error> {
         let frame = self.frames.last().expect("a frame is running");
-        frame
-            .slots
-            .get(slot as usize)
+        let nslots = self.program.functions[frame.func].nslots;
+        let slot = slot as usize;
+        if slot >= nslots {
+            return Err(Error::at(
+                line,
+                "internal error: local slot is out of range",
+            ));
+        }
+        self.stack
+            .get(frame.bp + slot)
             .cloned()
             .ok_or_else(|| Error::at(line, "internal error: local slot is out of range"))
     }
 
     fn write_local(&mut self, slot: u16, value: Value, line: usize) -> Result<(), Error> {
-        let frame = self.frames.last_mut().expect("a frame is running");
-        let Some(place) = frame.slots.get_mut(slot as usize) else {
+        let frame = self.frames.last().expect("a frame is running");
+        let nslots = self.program.functions[frame.func].nslots;
+        let slot = slot as usize;
+        if slot >= nslots {
+            return Err(Error::at(
+                line,
+                "internal error: local slot is out of range",
+            ));
+        }
+        let index = frame.bp + slot;
+        let Some(place) = self.stack.get_mut(index) else {
             return Err(Error::at(
                 line,
                 "internal error: local slot is out of range",
@@ -285,7 +319,15 @@ impl Machine<'_> {
         frame.ip = (frame.ip as i64 + offset as i64) as usize;
     }
 
+    fn operand_base(&self) -> usize {
+        let frame = self.frames.last().expect("a frame is running");
+        frame.bp + self.program.functions[frame.func].nslots
+    }
+
     fn pop(&mut self, line: usize) -> Result<Value, Error> {
+        if self.stack.len() <= self.operand_base() {
+            return Err(Error::at(line, "internal error: stack underflow"));
+        }
         self.stack
             .pop()
             .ok_or_else(|| Error::at(line, "internal error: stack underflow"))
@@ -311,11 +353,11 @@ impl Machine<'_> {
         }
     }
 
-    fn current_name(&self) -> String {
+    fn current_name(&self) -> &str {
         self.frames
             .last()
-            .map(|frame| self.program.functions[frame.func].name.clone())
-            .unwrap_or_else(|| "<main>".to_string())
+            .map(|frame| self.program.functions[frame.func].name.as_str())
+            .unwrap_or("<main>")
     }
 }
 
@@ -324,7 +366,7 @@ fn format_value(value: Value) -> String {
         Value::Int(value) => value.to_string(),
         Value::Bool(true) => "true".to_string(),
         Value::Bool(false) => "false".to_string(),
-        Value::Str(value) => value,
+        Value::Str(value) => value.as_ref().to_string(),
     }
 }
 
@@ -512,6 +554,148 @@ print(f(2));
 "
             ),
             vec!["false", "2"]
+        );
+    }
+
+    #[test]
+    fn zero_arity_call_preserves_caller_operands_and_empty_concat() {
+        assert_eq!(
+            lines(
+                "\
+fn seven() {
+  let tmp = 7;
+  return tmp;
+}
+fn echo(s) {
+  return \"\" + s + \"\";
+}
+let base = 1;
+print(base + seven() + 2);
+print(echo(\"kite\"));
+print(echo(\"\"));
+"
+            ),
+            vec!["10", "kite", ""]
+        );
+    }
+
+    #[test]
+    fn shared_stack_guards_local_slots_against_underflow_and_oob() {
+        use crate::bytecode::{CompiledFn, CompiledProgram, Instr, Op};
+
+        let underflow = CompiledProgram {
+            functions: vec![CompiledFn {
+                name: "<main>".to_string(),
+                arity: 0,
+                nslots: 1,
+                code: vec![
+                    Instr {
+                        op: Op::Pop,
+                        line: 1,
+                    },
+                    Instr {
+                        op: Op::Halt,
+                        line: 1,
+                    },
+                ],
+            }],
+            strings: Vec::new(),
+        };
+        assert_eq!(
+            super::execute(&underflow).unwrap_err().to_string(),
+            "line 1: internal error: stack underflow"
+        );
+
+        let bad_read = CompiledProgram {
+            functions: vec![CompiledFn {
+                name: "<main>".to_string(),
+                arity: 0,
+                nslots: 1,
+                code: vec![
+                    Instr {
+                        op: Op::PushInt(42),
+                        line: 1,
+                    },
+                    Instr {
+                        op: Op::GetLocal(1),
+                        line: 2,
+                    },
+                    Instr {
+                        op: Op::Halt,
+                        line: 2,
+                    },
+                ],
+            }],
+            strings: Vec::new(),
+        };
+        assert_eq!(
+            super::execute(&bad_read).unwrap_err().to_string(),
+            "line 2: internal error: local slot is out of range"
+        );
+
+        let bad_write = CompiledProgram {
+            functions: vec![CompiledFn {
+                name: "<main>".to_string(),
+                arity: 0,
+                nslots: 1,
+                code: vec![
+                    Instr {
+                        op: Op::PushInt(1),
+                        line: 1,
+                    },
+                    Instr {
+                        op: Op::PushInt(2),
+                        line: 2,
+                    },
+                    Instr {
+                        op: Op::SetLocal(1),
+                        line: 3,
+                    },
+                    Instr {
+                        op: Op::Halt,
+                        line: 3,
+                    },
+                ],
+            }],
+            strings: Vec::new(),
+        };
+        assert_eq!(
+            super::execute(&bad_write).unwrap_err().to_string(),
+            "line 3: internal error: local slot is out of range"
+        );
+
+        let bad_call = CompiledProgram {
+            functions: vec![
+                CompiledFn {
+                    name: "<main>".to_string(),
+                    arity: 0,
+                    nslots: 1,
+                    code: vec![
+                        Instr {
+                            op: Op::Call(1),
+                            line: 4,
+                        },
+                        Instr {
+                            op: Op::Halt,
+                            line: 4,
+                        },
+                    ],
+                },
+                CompiledFn {
+                    name: "f".to_string(),
+                    arity: 1,
+                    nslots: 1,
+                    code: vec![Instr {
+                        op: Op::MissingReturn,
+                        line: 1,
+                    }],
+                },
+            ],
+            strings: Vec::new(),
+        };
+        assert_eq!(
+            super::execute(&bad_call).unwrap_err().to_string(),
+            "line 4: internal error: missing arguments"
         );
     }
 }
