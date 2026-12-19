@@ -28,10 +28,11 @@ kite
 
 ## 语言里有什么
 
-- 有符号 64 位整数，以及布尔值 `true`、`false`
+- 有符号 64 位整数、布尔值 `true` / `false`，以及双引号字符串（支持 `\n`、`\t`、`\r`、`\\`、`\"` 转义）
 - `let` 绑定，还有赋值 `名字 = 表达式;`（`while` 用它更新变量）
-- 算术 `+` `-` `*` `/`、一元负号，以及 `!`
-- 比较 `==` `!=` `<` `<=` `>` `>=`
+- 算术 `+` `-` `*` `/`、字符串拼接 `+`、一元负号，以及 `!`
+- 逻辑短路运算符 `&&` 和 `||`
+- 比较 `==` `!=` `<` `<=` `>` `>=`（`==` 和 `!=` 支持整数、布尔值、字符串）
 - `if` / `else` / `else if`，以及 `while`
 - 带参数和返回值的函数，可以递归，也可以互相调用
 - 内建语句 `print(值);`
@@ -41,9 +42,9 @@ kite
 
 整数除法向 0 截断。除数为 0，或结果放不进 64 位整数，都是运行时错误。调用最多嵌套 1024 层（含顶层），再深会报 `call stack overflow`。
 
-类型靠用法推断，源码里不写类型。算术和大小比较要求整数；`==` 和 `!=` 的两边必须是同一类型；`if` 和 `while` 的条件必须是布尔值。函数的每条路径都要 `return`。没有 `else` 的 `if` 不算盖住全部路径。
+类型靠用法推断，源码里不写类型。`-`、`*`、`/` 和大小比较要求整数；`+` 要求两边同为整数或同为字符串；`&&`、`||`、`!` 以及 `if` / `while` 的条件必须是布尔值；`==` 和 `!=` 的两边必须是同一类型。函数的每条路径都要 `return`。没有 `else` 的 `if` 不算盖住全部路径。
 
-同一层的比较不能连写，`1 < 2 < 3` 是语法错误。加减和乘除可以连写，从左往右计算。`*`、`/` 比 `+`、`-` 更紧。
+同一层的比较不能连写，`1 < 2 < 3` 是语法错误。`||`、`&&`、加减和乘除可以连写，从左往右计算。优先级从紧到松：`*` / `/` > `+` / `-` > 大小比较 > `==` / `!=` > `&&` > `||`。
 
 ## 语法
 
@@ -58,17 +59,19 @@ statement  = "let" ident "=" expression ";"
            | "return" expression ";"
            | "print" "(" expression ")" ";"
            | expression ";" ;
-expression = equality ;
+expression = or ;
+or         = and { "||" and } ;
+and        = equality { "&&" equality } ;
 equality   = comparison [ ("==" | "!=") comparison ] ;
 comparison = term [ ("<" | "<=" | ">" | ">=") term ] ;
 term       = factor { ("+" | "-") factor } ;
 factor     = unary { ("*" | "/") unary } ;
 unary      = ("-" | "!") unary | call ;
 call       = primary [ "(" [ expression { "," expression } ] ")" ] ;
-primary    = integer | "true" | "false" | ident | "(" expression ")" ;
+primary    = integer | string | "true" | "false" | ident | "(" expression ")" ;
 ```
 
-`ident` 以字母或下划线开头。`integer` 是十进制整数，必须能放进有符号 64 位。块的花括号后面不加分号。
+`ident` 以字母或下划线开头。`integer` 是十进制整数，必须能放进有符号 64 位。`string` 是单行双引号字符串，仅支持 `\n`、`\t`、`\r`、`\\`、`\"` 转义。块的花括号后面不加分号。
 
 ## 示例
 
@@ -141,15 +144,15 @@ cargo run -- run examples/fib.kite
 ## 错误长什么样
 
 ```text
-line 1: the right side of '+' must be an int, found a bool
+line 1: the two sides of '+' have different types: the left is an int, the right is a bool
 line 1: expected ';' after the binding, found the end of the file
 line 3: division by zero
 ```
 
 ## 这一版没有的东西
 
-- 字符串、数组、浮点数、结构体
-- `&&`、`||`、取余、`break`、`continue`
+- 数组、浮点数、结构体
+- 取余、`break`、`continue`
 - 嵌套函数、闭包，以及函数读取顶层变量
 - 手写的类型标注
 - LLVM 或其他后端

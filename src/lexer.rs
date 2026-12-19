@@ -9,7 +9,6 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Token>, Error> {
 
 struct Lexer<'a> {
     source: &'a str,
-    chars: Vec<char>,
     pos: usize,
     line: usize,
 }
@@ -18,7 +17,6 @@ impl<'a> Lexer<'a> {
     fn new(source: &'a str) -> Self {
         Self {
             source,
-            chars: source.chars().collect(),
             pos: 0,
             line: 1,
         }
@@ -98,26 +96,35 @@ impl<'a> Lexer<'a> {
         let line = self.line;
         self.advance();
         let mut value = String::new();
+        let mut chunk_start = self.pos;
         loop {
+            let pos = self.pos;
             match self.advance() {
                 None | Some('\n' | '\r') => {
                     return Err(Error::at(line, "unterminated string"));
                 }
-                Some('"') => return Ok(TokenKind::Str(value)),
-                Some('\\') => match self.advance() {
-                    None | Some('\n' | '\r') => {
-                        return Err(Error::at(line, "unterminated string"));
+                Some('"') => {
+                    value.push_str(&self.source[chunk_start..pos]);
+                    return Ok(TokenKind::Str(value));
+                }
+                Some('\\') => {
+                    value.push_str(&self.source[chunk_start..pos]);
+                    match self.advance() {
+                        None | Some('\n' | '\r') => {
+                            return Err(Error::at(line, "unterminated string"));
+                        }
+                        Some('n') => value.push('\n'),
+                        Some('t') => value.push('\t'),
+                        Some('r') => value.push('\r'),
+                        Some('\\') => value.push('\\'),
+                        Some('"') => value.push('"'),
+                        Some(other) => {
+                            return Err(Error::at(line, format!("unknown escape '\\{other}'")));
+                        }
                     }
-                    Some('n') => value.push('\n'),
-                    Some('t') => value.push('\t'),
-                    Some('r') => value.push('\r'),
-                    Some('\\') => value.push('\\'),
-                    Some('"') => value.push('"'),
-                    Some(other) => {
-                        return Err(Error::at(line, format!("unknown escape '\\{other}'")));
-                    }
-                },
-                Some(ch) => value.push(ch),
+                    chunk_start = self.pos;
+                }
+                Some(_) => {}
             }
         }
     }
@@ -131,7 +138,7 @@ impl<'a> Lexer<'a> {
         if self.peek().is_some_and(is_ident_continue) {
             return Err(Error::at(line, "invalid number".to_string()));
         }
-        let text: String = self.chars[start..self.pos].iter().collect();
+        let text = &self.source[start..self.pos];
         match text.parse::<i64>() {
             Ok(value) => Ok(TokenKind::Int(value)),
             Err(_) => Err(Error::at(line, "integer literal is too large".to_string())),
@@ -144,8 +151,8 @@ impl<'a> Lexer<'a> {
         while self.peek().is_some_and(is_ident_continue) {
             self.advance();
         }
-        let text: String = self.chars[start..self.pos].iter().collect();
-        keyword(&text).unwrap_or(TokenKind::Ident(text))
+        let text = &self.source[start..self.pos];
+        keyword(text).unwrap_or_else(|| TokenKind::Ident(text.to_string()))
     }
 
     fn skip_trivia(&mut self) {
@@ -181,16 +188,18 @@ impl<'a> Lexer<'a> {
     }
 
     fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
+        self.source[self.pos..].chars().next()
     }
 
     fn peek_next(&self) -> Option<char> {
-        self.chars.get(self.pos + 1).copied()
+        let mut chars = self.source[self.pos..].chars();
+        chars.next()?;
+        chars.next()
     }
 
     fn advance(&mut self) -> Option<char> {
         let ch = self.peek()?;
-        self.pos += 1;
+        self.pos += ch.len_utf8();
         Some(ch)
     }
 }
@@ -310,7 +319,9 @@ mod tests {
             "line 1: unexpected character '&'"
         );
         assert_eq!(
-            tokenize("let x = 1;\nlet y = |;\n").unwrap_err().to_string(),
+            tokenize("let x = 1;\nlet y = |;\n")
+                .unwrap_err()
+                .to_string(),
             "line 2: unexpected character '|'"
         );
         assert_eq!(
@@ -380,5 +391,19 @@ mod tests {
     fn invalid_number() {
         let err = tokenize("let x = 1a;\n").unwrap_err();
         assert_eq!(err.to_string(), "line 1: invalid number");
+    }
+
+    #[test]
+    fn handles_utf8_in_strings_comments_and_errors() {
+        assert_eq!(
+            kinds("// 你好\n\"风筝\\n🚀\";"),
+            vec![
+                TokenKind::Str("风筝\n🚀".to_string()),
+                TokenKind::Semicolon,
+                TokenKind::Eof,
+            ]
+        );
+        let err = tokenize("let x = 1;\n€\n").unwrap_err();
+        assert_eq!(err.to_string(), "line 2: unexpected character '€'");
     }
 }

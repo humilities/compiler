@@ -377,30 +377,30 @@ impl Parser<'_> {
     }
 
     fn primary(&mut self) -> Result<Expr, Error> {
-        let token = self.peek().clone();
-        match &token.kind {
+        let line = self.peek().line;
+        match &self.peek().kind {
             TokenKind::Int(value) => {
                 let value = *value;
                 self.advance();
-                Ok(Expr::int(value, token.line))
+                Ok(Expr::int(value, line))
             }
             TokenKind::Str(value) => {
                 let value = value.clone();
                 self.advance();
-                Ok(Expr::str(value, token.line))
+                Ok(Expr::str(value, line))
             }
             TokenKind::True => {
                 self.advance();
-                Ok(Expr::bool(true, token.line))
+                Ok(Expr::bool(true, line))
             }
             TokenKind::False => {
                 self.advance();
-                Ok(Expr::bool(false, token.line))
+                Ok(Expr::bool(false, line))
             }
             TokenKind::Ident(name) => {
                 let name = name.clone();
                 self.advance();
-                Ok(Expr::ident(name, token.line))
+                Ok(Expr::ident(name, line))
             }
             TokenKind::LParen => {
                 self.advance();
@@ -412,23 +412,23 @@ impl Parser<'_> {
                 Ok(expr)
             }
             TokenKind::Print => Err(Error::at(
-                token.line,
+                line,
                 "print is a statement; it does not produce a value",
             )),
             TokenKind::Return | TokenKind::Let | TokenKind::If | TokenKind::While => {
                 Err(Error::at(
-                    token.line,
+                    line,
                     format!(
                         "{} is a statement; it does not produce a value",
-                        token.kind.label()
+                        self.peek().kind.label()
                     ),
                 ))
             }
             TokenKind::Fn => Err(Error::at(
-                token.line,
+                line,
                 "functions can only be declared at the top level",
             )),
-            TokenKind::Else => Err(Error::at(token.line, "else has no matching if")),
+            TokenKind::Else => Err(Error::at(line, "else has no matching if")),
             _ => Err(self.expected("an expression")),
         }
     }
@@ -523,14 +523,13 @@ impl Parser<'_> {
     }
 
     fn consume_ident(&mut self, what: &str) -> Result<(String, usize), Error> {
-        let token = self.peek().clone();
-        match token.kind {
-            TokenKind::Ident(name) => {
-                self.advance();
-                Ok((name, token.line))
-            }
-            _ => Err(self.expected(what)),
-        }
+        let line = self.peek().line;
+        let name = match &self.peek().kind {
+            TokenKind::Ident(name) => name.clone(),
+            _ => return Err(self.expected(what)),
+        };
+        self.advance();
+        Ok((name, line))
     }
 
     fn expect(&mut self, pred: impl Fn(&TokenKind) -> bool, what: &str) -> Result<(), Error> {
@@ -574,16 +573,16 @@ impl Parser<'_> {
         &self.tokens[(self.current + 1).min(self.tokens.len() - 1)]
     }
 
-    fn advance(&mut self) -> Token {
-        let token = self.peek().clone();
-        if !matches!(token.kind, TokenKind::Eof) {
+    fn advance(&mut self) -> &Token {
+        let index = self.current.min(self.tokens.len() - 1);
+        if !matches!(self.tokens[index].kind, TokenKind::Eof) {
             self.current += 1;
         }
-        token
+        &self.tokens[index]
     }
 
-    fn previous(&self) -> Token {
-        self.tokens[self.current - 1].clone()
+    fn previous(&self) -> &Token {
+        &self.tokens[self.current - 1]
     }
 }
 
