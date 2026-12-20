@@ -57,3 +57,46 @@ fn compile_and_runtime_errors_exit_nonzero() {
         .unwrap()
         .contains("file not found"));
 }
+
+#[test]
+fn asm_prints_x86_64_assembly() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/arith.kite");
+    let output = kite(&["asm", path.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains(".intel_syntax noprefix"), "{stdout}");
+    assert!(stdout.contains("kite_main:"), "{stdout}");
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn build_creates_working_native_executable() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/arith.kite");
+    let out = std::env::temp_dir().join(format!(
+        "kite-cli-build-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let build = kite(&["build", path.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert!(
+        build.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&out).output().unwrap();
+    let _ = fs::remove_file(&out);
+    assert!(
+        run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8(run.stdout).unwrap(), "14\ntrue\n");
+    assert!(run.stderr.is_empty());
+}

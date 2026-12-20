@@ -7,23 +7,49 @@
 
 use std::collections::HashMap;
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Function, Program, Stmt, StmtKind, UnaryOp};
+use crate::ast::{BinaryOp, Expr, ExprId, ExprKind, Function, Program, Stmt, StmtKind, UnaryOp};
 use crate::error::Error;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Concrete {
+pub(crate) enum Type {
     Int,
     Bool,
     Str,
 }
 
-impl Concrete {
+impl Type {
     fn name(self) -> &'static str {
         match self {
-            Concrete::Int => "an int",
-            Concrete::Bool => "a bool",
-            Concrete::Str => "a string",
+            Type::Int => "an int",
+            Type::Bool => "a bool",
+            Type::Str => "a string",
         }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FnSig {
+    pub params: Vec<Type>,
+    pub ret: Type,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TypeInfo {
+    expr_types: HashMap<ExprId, Type>,
+    /// Populated for upcoming x86_64 backend function lowering (M3).
+    #[allow(dead_code)]
+    fn_sigs: HashMap<String, FnSig>,
+}
+
+impl TypeInfo {
+    pub(crate) fn expr_type(&self, id: ExprId) -> Option<Type> {
+        self.expr_types.get(&id).copied()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn fn_sig(&self, name: &str) -> Option<&FnSig> {
+        self.fn_sigs.get(name)
     }
 }
 
@@ -32,7 +58,7 @@ struct TypeId(usize);
 
 struct Node {
     parent: usize,
-    concrete: Option<Concrete>,
+    concrete: Option<Type>,
 }
 
 struct Infer {
@@ -67,12 +93,12 @@ impl Infer {
         root
     }
 
-    fn concrete_of(&mut self, id: TypeId) -> Option<Concrete> {
+    fn concrete_of(&mut self, id: TypeId) -> Option<Type> {
         let root = self.find(id);
         self.nodes[root].concrete
     }
 
-    fn force(&mut self, id: TypeId, ty: Concrete) {
+    fn force(&mut self, id: TypeId, ty: Type) {
         let root = self.find(id);
         self.nodes[root].concrete = Some(ty);
     }
@@ -80,7 +106,7 @@ impl Infer {
     fn demand(
         &mut self,
         id: TypeId,
-        want: Concrete,
+        want: Type,
         line: usize,
         expectation: &str,
     ) -> Result<(), Error> {
@@ -102,7 +128,7 @@ impl Infer {
         left: TypeId,
         right: TypeId,
         line: usize,
-        message: impl FnOnce(Concrete, Concrete) -> String,
+        message: impl FnOnce(Type, Type) -> String,
     ) -> Result<(), Error> {
         let left_root = self.find(left);
         let right_root = self.find(right);
@@ -163,9 +189,11 @@ struct Checker {
     current_ret: Option<TypeId>,
     /// Additions whose type was still unknown. Resolved later to int or string.
     add_sites: Vec<(TypeId, usize)>,
+    /// Expression type variables collected during checking, resolved in `finish`.
+    expr_types: Vec<(ExprId, TypeId, usize)>,
 }
 
-pub(crate) fn check(program: &Program) -> Result<(), Error> {
+pub(crate) fn check(program: &Program) -> Result<TypeInfo, Error> {
     let mut checker = Checker::new();
     for function in &program.functions {
         checker.register(function)?;
@@ -189,6 +217,7 @@ impl Checker {
             current_fn: String::new(),
             current_ret: None,
             add_sites: Vec::new(),
+            expr_types: Vec::new(),
         }
     }
 
@@ -358,28 +387,31 @@ impl Checker {
 
     fn demand_cond(&mut self, cond: &Expr, expectation: &str) -> Result<(), Error> {
         let ty = self.check_expr(cond)?;
-        self.infer
-            .demand(ty, Concrete::Bool, cond.line, expectation)
+        self.infer.demand(ty, Type::Bool, cond.line, expectation)
     }
 
     fn check_expr(&mut self, expr: &Expr) -> Result<TypeId, Error> {
-        match &expr.kind {
-            ExprKind::Int(_) => Ok(self.fresh_concrete(Concrete::Int)),
-            ExprKind::Bool(_) => Ok(self.fresh_concrete(Concrete::Bool)),
-            ExprKind::Str(_) => Ok(self.fresh_concrete(Concrete::Str)),
-            ExprKind::Ident(name) => self.lookup_value(name, expr.line),
+        let ty = match &expr.kind {
+            ExprKind::Int(_) => self.fresh_concrete(Type::Int),
+            ExprKind::Bool(_) => self.fresh_concrete(Type::Bool),
+            ExprKind::Str(_) => self.fresh_concrete(Type::Str),
+            ExprKind::Ident(name) => self.lookup_value(name, expr.line)?,
             ExprKind::Unary { op, expr: inner } => {
                 let ty = self.check_expr(inner)?;
                 let (want, result, expectation) = match op {
-                    UnaryOp::Neg => (Concrete::Int, Concrete::Int, "unary '-' expects an int"),
-                    UnaryOp::Not => (Concrete::Bool, Concrete::Bool, "unary '!' expects a bool"),
+                    UnaryOp::Neg => (Type::Int, Type::Int, "unary '-' expects an int"),
+                    UnaryOp::Not => (Type::Bool, Type::Bool, "unary '!' expects a bool"),
                 };
                 self.infer.demand(ty, want, inner.line, expectation)?;
-                Ok(self.fresh_concrete(result))
+                self.fresh_concrete(result)
             }
-            ExprKind::Binary { op, left, right } => self.check_binary(*op, left, right, expr.line),
-            ExprKind::Call { name, args } => self.check_call(name, args, expr.line),
-        }
+            ExprKind::Binary { op, left, right } => {
+                self.check_binary(*op, left, right, expr.line)?
+            }
+            ExprKind::Call { name, args } => self.check_call(name, args, expr.line)?,
+        };
+        self.expr_types.push((expr.id, ty, expr.line));
+        Ok(ty)
     }
 
     fn check_binary(
@@ -396,47 +428,47 @@ impl Checker {
             BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
                 self.infer.demand(
                     left_ty,
-                    Concrete::Int,
+                    Type::Int,
                     left.line,
                     &format!("the left side of '{}' must be an int", op.symbol()),
                 )?;
                 self.infer.demand(
                     right_ty,
-                    Concrete::Int,
+                    Type::Int,
                     right.line,
                     &format!("the right side of '{}' must be an int", op.symbol()),
                 )?;
-                Ok(self.fresh_concrete(Concrete::Int))
+                Ok(self.fresh_concrete(Type::Int))
             }
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
                 self.infer.demand(
                     left_ty,
-                    Concrete::Int,
+                    Type::Int,
                     left.line,
                     &format!("the left side of '{}' must be an int", op.symbol()),
                 )?;
                 self.infer.demand(
                     right_ty,
-                    Concrete::Int,
+                    Type::Int,
                     right.line,
                     &format!("the right side of '{}' must be an int", op.symbol()),
                 )?;
-                Ok(self.fresh_concrete(Concrete::Bool))
+                Ok(self.fresh_concrete(Type::Bool))
             }
             BinaryOp::And | BinaryOp::Or => {
                 self.infer.demand(
                     left_ty,
-                    Concrete::Bool,
+                    Type::Bool,
                     left.line,
                     &format!("the left side of '{}' must be a bool", op.symbol()),
                 )?;
                 self.infer.demand(
                     right_ty,
-                    Concrete::Bool,
+                    Type::Bool,
                     right.line,
                     &format!("the right side of '{}' must be a bool", op.symbol()),
                 )?;
-                Ok(self.fresh_concrete(Concrete::Bool))
+                Ok(self.fresh_concrete(Type::Bool))
             }
             BinaryOp::Eq | BinaryOp::Ne => {
                 match (
@@ -462,7 +494,7 @@ impl Checker {
                 self.infer.unify(left_ty, right_ty, line, move |_, _| {
                     format!("the two sides of '{symbol}' have different types")
                 })?;
-                Ok(self.fresh_concrete(Concrete::Bool))
+                Ok(self.fresh_concrete(Type::Bool))
             }
         }
     }
@@ -482,8 +514,8 @@ impl Checker {
                 )
             })?;
         match self.infer.concrete_of(left_ty) {
-            Some(Concrete::Int) | Some(Concrete::Str) => Ok(left_ty),
-            Some(Concrete::Bool) => Err(Error::at(
+            Some(Type::Int) | Some(Type::Str) => Ok(left_ty),
+            Some(Type::Bool) => Err(Error::at(
                 line,
                 "'+' requires an int or a string, found a bool",
             )),
@@ -667,18 +699,18 @@ impl Checker {
             .push(Var { name, ty });
     }
 
-    fn fresh_concrete(&mut self, ty: Concrete) -> TypeId {
+    fn fresh_concrete(&mut self, ty: Type) -> TypeId {
         let id = self.infer.fresh();
         self.infer.force(id, ty);
         id
     }
 
-    fn finish(&mut self) -> Result<(), Error> {
+    fn finish(&mut self) -> Result<TypeInfo, Error> {
         let add_sites = self.add_sites.clone();
         for (ty, line) in add_sites {
             match self.infer.concrete_of(ty) {
-                Some(Concrete::Int) | Some(Concrete::Str) => {}
-                Some(Concrete::Bool) => {
+                Some(Type::Int) | Some(Type::Str) => {}
+                Some(Type::Bool) => {
                     return Err(Error::at(
                         line,
                         "'+' requires an int or a string, found a bool",
@@ -692,14 +724,16 @@ impl Checker {
                 }
             }
         }
+        let mut fn_sigs = HashMap::new();
         let names = self.order.clone();
         for name in names {
             let (params, ret, sig_line, sig_name) = {
                 let sig = self.functions.get(&name).expect("registered function");
                 (sig.params.clone(), sig.ret, sig.line, sig.name.clone())
             };
+            let mut param_types = Vec::with_capacity(params.len());
             for param in params {
-                if self.infer.concrete_of(param.ty).is_none() {
+                let Some(ty) = self.infer.concrete_of(param.ty) else {
                     return Err(Error::at(
                         param.line,
                         format!(
@@ -707,14 +741,22 @@ impl Checker {
                             param.name
                         ),
                     ));
-                }
+                };
+                param_types.push(ty);
             }
-            if self.infer.concrete_of(ret).is_none() {
+            let Some(ret_type) = self.infer.concrete_of(ret) else {
                 return Err(Error::at(
                     sig_line,
                     format!("could not determine the return type of function '{sig_name}'"),
                 ));
-            }
+            };
+            fn_sigs.insert(
+                sig_name,
+                FnSig {
+                    params: param_types,
+                    ret: ret_type,
+                },
+            );
         }
         let locals = self.locals.clone();
         for local in locals {
@@ -725,7 +767,21 @@ impl Checker {
                 ));
             }
         }
-        Ok(())
+        let mut expr_types = HashMap::with_capacity(self.expr_types.len());
+        let recorded = self.expr_types.clone();
+        for (id, ty_id, line) in recorded {
+            let Some(ty) = self.infer.concrete_of(ty_id) else {
+                return Err(Error::at(
+                    line,
+                    "internal error: unresolved expression type",
+                ));
+            };
+            expr_types.insert(id, ty);
+        }
+        Ok(TypeInfo {
+            expr_types,
+            fn_sigs,
+        })
     }
 }
 
@@ -767,7 +823,7 @@ mod tests {
     use crate::lexer::tokenize;
     use crate::parser::parse;
 
-    fn check_src(source: &str) -> Result<(), Error> {
+    fn check_src(source: &str) -> Result<TypeInfo, Error> {
         let tokens = tokenize(source).unwrap();
         let program = parse(&tokens).unwrap();
         check(&program)
@@ -1004,5 +1060,84 @@ print(even(4));
 ",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn records_inferred_expr_types_and_fn_sigs() {
+        let source = r#"
+fn add(a, b) {
+  return a + b;
+}
+fn join(a, b) {
+  return a + b;
+}
+let n = add(1, 2);
+let s = join("hi", "!");
+let ok = n == 3;
+let same = s == "hi!";
+print(ok);
+print(same);
+"#;
+        let tokens = tokenize(source).unwrap();
+        let program = parse(&tokens).unwrap();
+        let info = check(&program).unwrap();
+
+        assert_eq!(
+            info.fn_sig("add"),
+            Some(&FnSig {
+                params: vec![Type::Int, Type::Int],
+                ret: Type::Int,
+            })
+        );
+        assert_eq!(
+            info.fn_sig("join"),
+            Some(&FnSig {
+                params: vec![Type::Str, Type::Str],
+                ret: Type::Str,
+            })
+        );
+
+        let StmtKind::Let { value: n_val, .. } = &program.statements[0].kind else {
+            panic!("expected let n");
+        };
+        assert_eq!(info.expr_type(n_val.id), Some(Type::Int));
+
+        let StmtKind::Let { value: s_val, .. } = &program.statements[1].kind else {
+            panic!("expected let s");
+        };
+        assert_eq!(info.expr_type(s_val.id), Some(Type::Str));
+
+        let StmtKind::Let { value: ok_val, .. } = &program.statements[2].kind else {
+            panic!("expected let ok");
+        };
+        assert_eq!(info.expr_type(ok_val.id), Some(Type::Bool));
+        let ExprKind::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } = &ok_val.kind
+        else {
+            panic!("expected ==");
+        };
+        assert_eq!(info.expr_type(left.id), Some(Type::Int));
+        assert_eq!(info.expr_type(right.id), Some(Type::Int));
+
+        let StmtKind::Let {
+            value: same_val, ..
+        } = &program.statements[3].kind
+        else {
+            panic!("expected let same");
+        };
+        assert_eq!(info.expr_type(same_val.id), Some(Type::Bool));
+        let ExprKind::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } = &same_val.kind
+        else {
+            panic!("expected ==");
+        };
+        assert_eq!(info.expr_type(left.id), Some(Type::Str));
+        assert_eq!(info.expr_type(right.id), Some(Type::Str));
     }
 }

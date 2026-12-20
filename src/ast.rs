@@ -54,8 +54,12 @@ pub enum StmtKind {
     Expr(Expr),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExprId(pub usize);
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Expr {
+    pub id: ExprId,
     pub kind: ExprKind,
     pub line: usize,
 }
@@ -123,36 +127,41 @@ impl BinaryOp {
 }
 
 impl Expr {
-    pub(crate) fn int(value: i64, line: usize) -> Self {
+    pub(crate) fn int(id: ExprId, value: i64, line: usize) -> Self {
         Self {
+            id,
             kind: ExprKind::Int(value),
             line,
         }
     }
 
-    pub(crate) fn bool(value: bool, line: usize) -> Self {
+    pub(crate) fn bool(id: ExprId, value: bool, line: usize) -> Self {
         Self {
+            id,
             kind: ExprKind::Bool(value),
             line,
         }
     }
 
-    pub(crate) fn ident(name: String, line: usize) -> Self {
+    pub(crate) fn ident(id: ExprId, name: String, line: usize) -> Self {
         Self {
+            id,
             kind: ExprKind::Ident(name),
             line,
         }
     }
 
-    pub(crate) fn str(value: String, line: usize) -> Self {
+    pub(crate) fn str(id: ExprId, value: String, line: usize) -> Self {
         Self {
+            id,
             kind: ExprKind::Str(value),
             line,
         }
     }
 
-    pub(crate) fn unary(op: UnaryOp, expr: Expr, line: usize) -> Self {
+    pub(crate) fn unary(id: ExprId, op: UnaryOp, expr: Expr, line: usize) -> Self {
         Self {
+            id,
             kind: ExprKind::Unary {
                 op,
                 expr: Box::new(expr),
@@ -161,8 +170,9 @@ impl Expr {
         }
     }
 
-    pub(crate) fn binary(op: BinaryOp, left: Expr, right: Expr, line: usize) -> Self {
+    pub(crate) fn binary(id: ExprId, op: BinaryOp, left: Expr, right: Expr, line: usize) -> Self {
         Self {
+            id,
             kind: ExprKind::Binary {
                 op,
                 left: Box::new(left),
@@ -172,8 +182,9 @@ impl Expr {
         }
     }
 
-    pub(crate) fn call(name: String, args: Vec<Expr>, line: usize) -> Self {
+    pub(crate) fn call(id: ExprId, name: String, args: Vec<Expr>, line: usize) -> Self {
         Self {
+            id,
             kind: ExprKind::Call { name, args },
             line,
         }
