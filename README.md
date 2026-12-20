@@ -141,6 +141,21 @@ print(fib(10));
 cargo run -- run examples/fib.kite
 ```
 
+## 实验性 x86_64 原生后端（M1）
+
+除字节码虚拟机（`kite run`）外，项目正在推进不依赖虚拟机的 **x86_64 Linux 手写汇编后端**（完整设计与里程碑计划见 [docs/x86_64-backend-plan.md](docs/x86_64-backend-plan.md)）：
+
+```bash
+# 查看生成的 Intel 语法 x86_64 汇编
+cargo run -- asm examples/arith.kite
+
+# 编译并链接成原生可执行文件（需 x86_64 Linux 且已安装 cc）
+cargo run -- build examples/arith.kite -o /tmp/arith
+/tmp/arith
+```
+
+当前 M1 支持顶层顺序语句、整数/布尔运算、`let`/赋值、`print` 以及除零和溢出检查；控制流、函数与字符串将按 M2–M4 逐步实现。
+
 ## 错误长什么样
 
 ```text
@@ -155,4 +170,4 @@ line 3: division by zero
 - 取余、`break`、`continue`
 - 嵌套函数、闭包，以及函数读取顶层变量
 - 手写的类型标注
-- LLVM 或其他后端
+- LLVM 后端（手写 x86_64 原生后端正在按 [docs/x86_64-backend-plan.md](docs/x86_64-backend-plan.md) 推进，已完成 M1）

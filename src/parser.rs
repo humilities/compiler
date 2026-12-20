@@ -26,7 +26,9 @@
 //! A second operator at the equality or comparison level is a syntax error.
 //! `||` and `&&` associate to the left. A single `&` or `|` is not an operator.
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Function, Param, Program, Stmt, StmtKind, UnaryOp};
+use crate::ast::{
+    BinaryOp, Expr, ExprId, ExprKind, Function, Param, Program, Stmt, StmtKind, UnaryOp,
+};
 use crate::error::Error;
 use crate::token::{Token, TokenKind};
 
@@ -37,12 +39,18 @@ pub(crate) fn parse(tokens: &[Token]) -> Result<Program, Error> {
             "internal error: token stream is missing the end marker",
         ));
     }
-    Parser { tokens, current: 0 }.parse_program()
+    Parser {
+        tokens,
+        current: 0,
+        next_expr_id: 0,
+    }
+    .parse_program()
 }
 
 struct Parser<'a> {
     tokens: &'a [Token],
     current: usize,
+    next_expr_id: usize,
 }
 
 impl Parser<'_> {
@@ -270,7 +278,8 @@ impl Parser<'_> {
         let mut expr = self.and()?;
         while let Some((op, line)) = self.eat_or() {
             let right = self.and()?;
-            expr = Expr::binary(op, expr, right, line);
+            let id = self.next_id();
+            expr = Expr::binary(id, op, expr, right, line);
         }
         Ok(expr)
     }
@@ -279,7 +288,8 @@ impl Parser<'_> {
         let mut expr = self.equality()?;
         while let Some((op, line)) = self.eat_and() {
             let right = self.equality()?;
-            expr = Expr::binary(op, expr, right, line);
+            let id = self.next_id();
+            expr = Expr::binary(id, op, expr, right, line);
         }
         Ok(expr)
     }
@@ -296,7 +306,8 @@ impl Parser<'_> {
                 "this operator cannot be chained. Write two separate comparisons",
             ));
         }
-        Ok(Expr::binary(op, left, right, line))
+        let id = self.next_id();
+        Ok(Expr::binary(id, op, left, right, line))
     }
 
     fn comparison(&mut self) -> Result<Expr, Error> {
@@ -311,14 +322,16 @@ impl Parser<'_> {
                 "this operator cannot be chained. Write two separate comparisons",
             ));
         }
-        Ok(Expr::binary(op, left, right, line))
+        let id = self.next_id();
+        Ok(Expr::binary(id, op, left, right, line))
     }
 
     fn term(&mut self) -> Result<Expr, Error> {
         let mut expr = self.factor()?;
         while let Some((op, line)) = self.eat_term() {
             let right = self.factor()?;
-            expr = Expr::binary(op, expr, right, line);
+            let id = self.next_id();
+            expr = Expr::binary(id, op, expr, right, line);
         }
         Ok(expr)
     }
@@ -327,7 +340,8 @@ impl Parser<'_> {
         let mut expr = self.unary()?;
         while let Some((op, line)) = self.eat_factor() {
             let right = self.unary()?;
-            expr = Expr::binary(op, expr, right, line);
+            let id = self.next_id();
+            expr = Expr::binary(id, op, expr, right, line);
         }
         Ok(expr)
     }
@@ -336,12 +350,14 @@ impl Parser<'_> {
         if self.eat(|kind| matches!(kind, TokenKind::Minus)) {
             let line = self.previous().line;
             let expr = self.unary()?;
-            return Ok(Expr::unary(UnaryOp::Neg, expr, line));
+            let id = self.next_id();
+            return Ok(Expr::unary(id, UnaryOp::Neg, expr, line));
         }
         if self.eat(|kind| matches!(kind, TokenKind::Bang)) {
             let line = self.previous().line;
             let expr = self.unary()?;
-            return Ok(Expr::unary(UnaryOp::Not, expr, line));
+            let id = self.next_id();
+            return Ok(Expr::unary(id, UnaryOp::Not, expr, line));
         }
         self.call()
     }
@@ -373,7 +389,8 @@ impl Parser<'_> {
             |kind| matches!(kind, TokenKind::RParen),
             "')' after the arguments",
         )?;
-        Ok(Expr::call(name, args, expr.line))
+        let id = self.next_id();
+        Ok(Expr::call(id, name, args, expr.line))
     }
 
     fn primary(&mut self) -> Result<Expr, Error> {
@@ -382,25 +399,30 @@ impl Parser<'_> {
             TokenKind::Int(value) => {
                 let value = *value;
                 self.advance();
-                Ok(Expr::int(value, line))
+                let id = self.next_id();
+                Ok(Expr::int(id, value, line))
             }
             TokenKind::Str(value) => {
                 let value = value.clone();
                 self.advance();
-                Ok(Expr::str(value, line))
+                let id = self.next_id();
+                Ok(Expr::str(id, value, line))
             }
             TokenKind::True => {
                 self.advance();
-                Ok(Expr::bool(true, line))
+                let id = self.next_id();
+                Ok(Expr::bool(id, true, line))
             }
             TokenKind::False => {
                 self.advance();
-                Ok(Expr::bool(false, line))
+                let id = self.next_id();
+                Ok(Expr::bool(id, false, line))
             }
             TokenKind::Ident(name) => {
                 let name = name.clone();
                 self.advance();
-                Ok(Expr::ident(name, line))
+                let id = self.next_id();
+                Ok(Expr::ident(id, name, line))
             }
             TokenKind::LParen => {
                 self.advance();
@@ -431,6 +453,12 @@ impl Parser<'_> {
             TokenKind::Else => Err(Error::at(line, "else has no matching if")),
             _ => Err(self.expected("an expression")),
         }
+    }
+
+    fn next_id(&mut self) -> ExprId {
+        let id = ExprId(self.next_expr_id);
+        self.next_expr_id += 1;
+        id
     }
 
     fn eat_or(&mut self) -> Option<(BinaryOp, usize)> {
